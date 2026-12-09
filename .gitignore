@@ -1,0 +1,19 @@
+# Python caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+
+# Virtual environments & local builds
+.venv/
+venv/
+ros2_ws/
+
+# Local user payload / machine-specific config
+.piper_payload*.json
+.piperx_payload*.json
+
+# OS / editor noise
+.DS_Store
+.vscode/
+*.swp

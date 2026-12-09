@@ -1,0 +1,1803 @@
+diff --git a/src/agx_arm_ctrl/agx_arm_ctrl/agx_arm_ctrl_single_node.py b/src/agx_arm_ctrl/agx_arm_ctrl/agx_arm_ctrl_single_node.py
+index 7b6a924..f70fc15 100644
+--- a/src/agx_arm_ctrl/agx_arm_ctrl/agx_arm_ctrl_single_node.py
++++ b/src/agx_arm_ctrl/agx_arm_ctrl/agx_arm_ctrl_single_node.py
+@@ -7,6 +7,7 @@ import json
+ import re
+ import threading
+ from typing import Optional
++from types import SimpleNamespace
+ from pyAgxArm import (
+     create_agx_arm_config,
+     AgxArmFactory,
+@@ -15,11 +16,17 @@ from pyAgxArm import (
+     resolve_firmware_profile,
+ )
+ from rclpy.node import Node
++from rcl_interfaces.msg import ParameterDescriptor
+ from rclpy.executors import ExternalShutdownException
+ from sensor_msgs.msg import JointState
+ from diagnostic_msgs.msg import DiagnosticArray, DiagnosticStatus, KeyValue
+ from builtin_interfaces.msg import Time
+ from std_srvs.srv import SetBool, Empty
++from std_msgs.msg import Header
++from agx_arm_msgs.srv import SetGravity
++from ament_index_python.packages import get_package_share_directory
++from pathlib import Path
++from agx_arm_ctrl.gravity import GravityModel, GravitySession, Payload, FAULT_FIELDS, LIMITS, SUPPORTED_PIPER_MODELS, check_gravity_angles, limits_for_model
+ from geometry_msgs.msg import Pose, PoseStamped, PoseArray
+ from scipy.spatial.transform import Rotation as R
+ 
+@@ -82,6 +89,7 @@ if TYPE_CHECKING:
+ class AgxArmRosNode(Node):
+ 
+     _STATUS_TIMEOUT_S = 2.0
++    _ENABLE_FEEDBACK_TIMEOUT_S = 1.0
+ 
+     def __init__(self):
+         super().__init__("agx_arm_ctrl_single_node")
+@@ -106,21 +114,24 @@ class AgxArmRosNode(Node):
+         ### services
+         self._setup_services()
+ 
++        self._setup_gravity()
++
+         ### publisher thread
+         self.publisher_thread = threading.Thread(target=self._publish_thread)
+         self.publisher_thread.start()
+ 
+     ### initialization methods
+     def _declare_parameters(self):
+-        self.declare_parameter("can_port", "can0")
+-        self.declare_parameter("arm_type", "piper")
+-        self.declare_parameter("auto_enable", True)
+-        self.declare_parameter("fast_mode", False)
+-        self.declare_parameter("speed_percent", 0)
+-        self.declare_parameter("fw_version", "")
++        # These are read once into active driver fields. Dynamic updates would
++        # otherwise report a new safety configuration while still using the old.
++        for name, default in (
++            ("can_port", "can0"), ("arm_type", "piper"), ("auto_enable", True),
++            ("fast_mode", False), ("speed_percent", 0), ("fw_version", ""),
++            ("effector_type", "none"),
++        ):
++            self.declare_parameter(name, default, ParameterDescriptor(read_only=True))
+         self.declare_parameter("pub_rate", 200)
+         self.declare_parameter("enable_timeout", 5.0)
+-        self.declare_parameter("effector_type", "none")
+         self.declare_parameter("revo2_type", "left")
+         self.declare_parameter("tcp_offset", [0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+         self.declare_parameter("gripper_default_effort", 1.0)
+@@ -174,6 +185,8 @@ class AgxArmRosNode(Node):
+         self.is_nero = "nero" in self.arm_type
+         self.is_switch_seamlessly = True
+         self.is_mit_mode = False
++        # Startup/reconnect bookkeeping only. Motion admission must inspect
++        # current motor feedback: the first CAN sample can arrive after startup.
+         self.enable_flag = False
+         self.control_ready = False
+         self._control_ready_logged = False
+@@ -242,6 +255,8 @@ class AgxArmRosNode(Node):
+             )
+             self.get_logger().info(f"fw_version: {self.firmware_profile}, {self.firmware_version}, {self.firmware_profile}")
+ 
++        self._declare_resolved_firmware()
++
+         if self.is_piper:
+             self.is_switch_seamlessly = not (
+                 self.firmware_profile == PiperFW.DEFAULT
+@@ -260,10 +275,37 @@ class AgxArmRosNode(Node):
+             self.agx_arm = AgxArmFactory.create_arm(config)
+             self.agx_arm.connect()
+ 
+-        if 0 < self.speed_percent <= 100:
+-            self.agx_arm.set_speed_percent(self.speed_percent)
++        self._configure_startup_speed()
+         self.agx_arm.set_tcp_offset(self.tcp_offset)
+ 
++    def _configure_startup_speed(self):
++        """Keep manual PiPER startup passive; MOVE packets send the cached speed.
++
++        The supported PiPER SDK stores speed in _msg_mode and move_j sends that
++        packet via its automatic motion-mode setter. Calling set_speed_percent
++        here would itself send a CAN-control mode packet before user action.
++        """
++        if not 0 < self.speed_percent <= 100:
++            return
++        if self.is_piper and not self.auto_enable:
++            mode_message = getattr(self.agx_arm, "_msg_mode", None)
++            if mode_message is None or not hasattr(mode_message, "move_spd_rate_ctrl"):
++                raise RuntimeError("SDK does not support passive PiPER speed configuration")
++            mode_message.move_spd_rate_ctrl = self.speed_percent
++        else:
++            self.agx_arm.set_speed_percent(self.speed_percent)
++
++    def _declare_resolved_firmware(self):
++        """Expose the actual SDK profile selected at startup without CAN writes."""
++        for name, value in (
++            ("resolved_fw_version", self.firmware_profile),
++            ("resolved_firmware_version", self.firmware_version),
++            ("firmware_source", "configured" if self.fw_version else "detected"),
++        ):
++            self.declare_parameter(
++                name, str(value), ParameterDescriptor(read_only=True)
++            )
++
+     def _resolve_firmware_profile(self, firmware_version):
+         try:
+             return resolve_firmware_profile(self.arm_type, firmware_version)
+@@ -414,13 +456,73 @@ class AgxArmRosNode(Node):
+         value = array[index]
+         return default if math.isnan(value) else value
+ 
++    def _joint_feedback(self):
++        """Require all three PiPER CAN angle pairs; never use partial SDK zeros.
++
++        The installed SDK's aggregate takes the last available pair timestamp,
++        so a healthy J5/J6 packet can mask missing or stale J1..J4. Copy actual
++        per-pair fields and preserve the oldest source timestamp instead. Private
++        parser access is deliberately fail-closed for incompatible SDK versions.
++        """
++        if not self.is_piper:
++            sample = self.agx_arm.get_joint_angles()
++            return sample if sample is not None and sample.hz > 0 else None
++        parser = getattr(self.agx_arm, "_parser", None)
++        if parser is None:
++            return None
++        positions, stamps = [], []
++        for pair_name, first, second in (("joint_12", "joint_1", "joint_2"),
++                                         ("joint_34", "joint_3", "joint_4"),
++                                         ("joint_56", "joint_5", "joint_6")):
++            pair = getattr(parser, pair_name, None)
++            if pair is None:
++                return None
++            try:
++                stamp = float(pair.timestamp)
++                values = (float(getattr(pair.msg, first)), float(getattr(pair.msg, second)))
++                # Reject a packet whose timestamp changed during the copy.
++                if stamp != float(pair.timestamp):
++                    return None
++            except (TypeError, ValueError, AttributeError):
++                return None
++            if not math.isfinite(stamp) or stamp <= 0 or not all(math.isfinite(value) for value in values):
++                return None
++            positions.extend(values)
++            stamps.append(stamp)
++        now = time.time()  # Read after copying; the CAN thread may just update a pair.
++        if any(not 0.0 <= now - stamp <= 0.5 for stamp in stamps):
++            return None
++        return SimpleNamespace(msg=positions, timestamp=min(stamps))
++
+     def _check_arm_ready(self) -> bool:
+-        joint_states = self.agx_arm.get_joint_angles()
+-        if joint_states is None or joint_states.hz <= 0:
++        return self._joint_feedback() is not None
++
++    def _all_joints_enabled(self) -> bool:
++        """Read actual enable feedback; never enable motors or trust startup cache."""
++        if type(self.arm_joint_count) is not int or self.arm_joint_count <= 0:
+             return False
+-        return True
++        stamps = []
++        for index in range(1, self.arm_joint_count + 1):
++            feedback = self.agx_arm.get_driver_states(index)
++            if feedback is None:
++                return False
++            try:
++                stamp = float(feedback.timestamp)
++                enabled = feedback.msg.foc_status.driver_enable_status
++                if stamp != float(feedback.timestamp) or enabled is not True:
++                    return False
++            except (AttributeError, TypeError, ValueError):
++                return False
++            stamps.append(stamp)
++        # Sample the clock after the CAN cache, which is updated on another thread.
++        now = time.time()
++        return all(math.isfinite(stamp) and stamp > 0.0
++                   and 0.0 <= now - stamp <= self._ENABLE_FEEDBACK_TIMEOUT_S
++                   for stamp in stamps)
+ 
+     def _check_can_control(self) -> bool:
++        if getattr(self, '_gravity', None) is not None and self._gravity.owns_arm is True:
++            return False
+         if not self.control_ready:
+             # Startup warm-up: ignore incoming control commands until a valid
+             # joint state stream is available.
+@@ -428,8 +530,8 @@ class AgxArmRosNode(Node):
+         if not self._check_arm_ready():
+             self.get_logger().warn("Agx_arm is not connected, cannot control")
+             return False
+-        if not self.enable_flag:
+-            self.get_logger().warn("Agx_arm is not enabled, cannot control")
++        if not self._all_joints_enabled():
++            self.get_logger().warn("Fresh enabled feedback for all joints is required, cannot control")
+             return False
+         if not self.control_enabled:
+             if not self._control_gate_block_logged:
+@@ -441,6 +543,127 @@ class AgxArmRosNode(Node):
+         self._control_gate_block_logged = False
+         return True
+ 
++    def _setup_gravity(self):
++        model, self._gravity_model_error = None, ''
++        try:
++            if self.arm_type not in SUPPORTED_PIPER_MODELS:
++                raise ValueError('重力模式仅支持 PiPER 系列（piper / piper_h / piper_l / piper_x）')
++            directory = Path(get_package_share_directory('agx_arm_description')) / f'agx_arm_urdf/{self.arm_type}/urdf'
++            model = GravityModel(directory / f'{self.arm_type}_description.urdf', directory / f'{self.arm_type}_with_gripper_description.xacro')
++        except Exception as exc:
++            self._gravity_model_error = str(exc)
++        self._gravity = GravitySession(model, self._gravity_read, self._gravity_write, self._gravity_hold, self._release_gravity_gripper)
++        self._gravity_pub = self.create_publisher(DiagnosticArray, 'feedback/gravity_status', 1)
++        self.create_subscription(Header, 'control/gravity_heartbeat', self._gravity_heartbeat, 1)
++        self.create_service(SetGravity, 'gravity_enable', self._gravity_enable)
++        self._gravity_timer = self.create_timer(.01, self._gravity_tick)
++        self._gravity_status_timer = self.create_timer(.05, self._publish_gravity_status)
++
++    def _gravity_read(self):
++        if self.arm_type not in SUPPORTED_PIPER_MODELS or self.firmware_profile not in ('v188', 'v189'):
++            raise ValueError('重力模式仅支持 PiPER 系列的 V188 / V189 协议')
++        if self.auto_enable or self.fast_mode or self.effector_type != 'agx_gripper':
++            raise ValueError('请使用标准面板驱动配置和原装夹爪')
++        pose, arm = self._joint_feedback(), self.agx_arm.get_arm_status()
++        if pose is None or arm is None:
++            raise ValueError('缺少关节或模式反馈')
++        q, pose_stamp = list(pose.msg), pose.timestamp
++        mode, source, teach = arm.msg.mode_feedback, arm.msg.ctrl_mode, arm.msg.teach_status
++        arm_stamp = arm.timestamp
++        if source != 1 or teach not in (0, 2, 6) or arm.msg.arm_status != 0 or arm.msg.err_code != 0:
++            raise ValueError('重力模式需要正常的 CAN 控制状态')
++        velocity, low_stamps, fast_stamps = [], [], []
++        for index in range(1, 7):
++            slow, fast = self.agx_arm.get_driver_states(index), self.agx_arm.get_motor_states(index)
++            if slow is None or fast is None:
++                raise ValueError(f'J{index} 电机反馈缺失')
++            slow_stamp, fast_stamp = slow.timestamp, fast.timestamp
++            status = slow.msg.foc_status
++            if status.driver_enable_status is not True or any(getattr(status, field, True) is not False for field in FAULT_FIELDS):
++                raise ValueError(f'J{index} 未使能或有电机故障')
++            velocity.append(float(fast.msg.velocity))
++            if slow_stamp != slow.timestamp or fast_stamp != fast.timestamp:
++                raise ValueError('电机反馈正在更新，请重试')
++            low_stamps.append(slow_stamp)
++            fast_stamps.append(fast_stamp)
++        grip = self.gripper.get_status() if self.gripper is not None else None
++        if grip is None or grip.mode != 'width' or not math.isfinite(grip.width) or not 0 <= grip.width <= .1:
++            raise ValueError('夹爪开口反馈无效，不能确认末端模型')
++        grip_faults = ('voltage_too_low', 'motor_overheating', 'driver_overcurrent',
++                       'driver_overheating', 'sensor_status', 'driver_error_status')
++        if (type(grip.driver_enable_status) is not bool
++                or (not grip.driver_enable_status and self._gravity.manual_gripper is not True)
++                or any(getattr(grip, field, True) is not False for field in grip_faults)):
++            raise ValueError('夹爪未使能或有故障，不能保持当前开口')
++        now = time.time()
++        for stamps, timeout in (([pose_stamp, arm_stamp] + fast_stamps, .15), (low_stamps, .5), ([grip.timestamp], .5)):
++            if any(not math.isfinite(stamp) or stamp <= 0 or not 0 <= now - stamp <= timeout for stamp in stamps):
++                raise ValueError('重力控制反馈已过期')
++        return dict(q=q, velocity=velocity, width=grip.width, mode=mode, stamp=arm_stamp,
++                    gripper_enabled=grip.driver_enable_status, gripper_stamp=grip.timestamp)
++
++    def _release_gravity_gripper(self):
++        # SDK return value may reflect the pre-command cache. Confirm on a later frame.
++        self.gripper.disable()
++        return time.time()
++
++    def _gravity_write(self, q, kp, kd, torque):
++        for index in range(6):
++            self.agx_arm.move_mit(index + 1, float(q[index]), 0., float(kp), float(kd[index]), float(torque[index]))
++        self.is_mit_mode = True
++
++    def _gravity_hold(self):
++        # Validate mode, all angle pairs and motor enable bits before choosing
++        # the measured target; do not use a saved pre-drag position.
++        arm = self.agx_arm.get_arm_status()
++        if arm is None or arm.msg.ctrl_mode != 1 or not 0 <= time.time() - arm.timestamp <= .5:
++            raise ValueError('无法确认当前 CAN 控制来源')
++        pose = self._joint_feedback()
++        if pose is None or not self._all_joints_enabled():
++            raise ValueError('没有新鲜且已使能的六轴反馈，无法确认位置保持')
++        q = list(pose.msg)
++        if (len(q) != 6 or not all(math.isfinite(value) for value in q)
++                or not 0 <= time.time() - pose.timestamp <= .15):
++            raise ValueError('保持位置无效')
++        check_gravity_angles(q, arm_type=self.arm_type)
++        target = [float(max(low, min(high, value))) for value, (low, high) in zip(q, limits_for_model(self.arm_type))]
++        self.agx_arm.move_j(target)
++        self.is_mit_mode = False
++        return arm.timestamp
++
++    def _gravity_heartbeat(self, msg):
++        stamp = msg.stamp.sec + msg.stamp.nanosec / 1e9
++        self._gravity.heartbeat(msg.frame_id, stamp, time.time(), time.monotonic())
++
++    def _gravity_enable(self, request, response):
++        try:
++            if request.enable:
++                if self._gravity_model_error:
++                    raise ValueError('重力模型不可用：' + self._gravity_model_error)
++                if self.control_enabled:
++                    raise ValueError('请先结束位置控制，再进入重力模式')
++                payload = Payload.checked(request.payload_mass, request.payload_com, request.setup_confirmed)
++                self._gravity.start(request.session_id, payload, time.monotonic(),
++                                    damping_scale=request.damping_scale, manual_gripper=request.manual_gripper)
++            else:
++                if self._gravity.owns_arm and request.session_id != self._gravity.session_id:
++                    raise ValueError('重力会话不匹配')
++                self._gravity.stop(time.monotonic())
++            response.success, response.message = True, self._gravity.detail
++        except Exception as exc:
++            response.success, response.message = False, str(exc)
++        return response
++
++    def _gravity_tick(self):
++        self._gravity.tick(time.monotonic())
++
++    def _publish_gravity_status(self):
++        values = self._gravity.status()
++        if self._gravity_model_error:
++            values['error'] = self._gravity_model_error
++        self._publish_diagnostic_status(self._gravity_pub, 'gravity', time.time(), values,
++            DiagnosticStatus.ERROR if values['error'] else DiagnosticStatus.OK, values['detail'])
++
+     def _create_pose_cmd(self, pose: Pose) -> list:
+         quaternion = [
+             pose.orientation.x,
+@@ -525,7 +748,7 @@ class AgxArmRosNode(Node):
+                 if not feedback_alive:
+                     feedback_alive = True
+                     self.get_logger().info("Agx_arm feedback recovered, restoring state")
+-                    if self.enable_flag:
++                    if self.enable_flag and self.auto_enable:
+                         self.get_logger().info("Re-enabling the arm after feedback recovery")
+                         for attempt in range(1, 6):
+                             if self._enable_arm(True, timeout=self.enable_timeout):
+@@ -549,6 +772,10 @@ class AgxArmRosNode(Node):
+                     self.get_logger().warn("Agx_arm feedback lost")
+                     self.cpv_cv_configured_joints.clear()
+                     self.control_ready = False
++                    if not self.auto_enable:
++                        # A manual session must be deliberately reopened after
++                        # a transport failure. Never re-enable on its behalf.
++                        self.control_enabled = False
+             now = time.perf_counter()
+             sleep_time = next_deadline - now
+             if sleep_time > 0:
+@@ -561,7 +788,7 @@ class AgxArmRosNode(Node):
+         if self.gripper is None or not self.gripper.is_ok():
+             return []
+         status = self.gripper.get_status()
+-        if status is None:
++        if status is None or status.mode != "width":
+             return []
+ 
+         return [(GRIPPER_JOINT_NAME, status.width, 0.0, status.force)]
+@@ -597,8 +824,8 @@ class AgxArmRosNode(Node):
+         return result
+ 
+     def _publish_joint_states(self):
+-        joint_states = self.agx_arm.get_joint_angles()
+-        if joint_states is None or joint_states.hz <= 0:
++        joint_states = self._joint_feedback()
++        if joint_states is None:
+             return
+ 
+         velocitys = []
+@@ -680,11 +907,14 @@ class AgxArmRosNode(Node):
+             status.message = "low-speed feedback unavailable"
+             values = {
+                 name: "unknown"
+-                for name in ("enabled", *fault_fields, *numeric_fields)
++                for name in ("enabled", "source_timestamp", *fault_fields, *numeric_fields)
+             }
+             feedback = self.agx_arm.get_driver_states(joint_index)
+             if feedback is not None:
+                 timestamp = feedback.timestamp
++                # Preserve CAN source age for consumers; this DiagnosticArray is
++                # published on a timer and its own header is not a sample clock.
++                values["source_timestamp"] = str(timestamp)
+                 # Read the clock after the cache; the CAN thread may update it at any time.
+                 age = time.time() - timestamp
+                 if (
+@@ -801,7 +1031,7 @@ class AgxArmRosNode(Node):
+                 name: getattr(status, name)
+                 for name in (
+                     *fault_fields,
+-                    "driver_enable_status", "homing_status",
++                    "driver_enable_status", "homing_status", "mode",
+                 )
+             }
+             faults = [name for name in fault_fields if values[name]]
+@@ -1131,6 +1361,8 @@ class AgxArmRosNode(Node):
+     ### service callbacks
+     def _enable_callback(self, request, response):
+         try:
++            if getattr(self, '_gravity', None) is not None and self._gravity.owns_arm is True:
++                raise ValueError('请先退出重力模式，再改变电机使能')
+             if not self._check_arm_ready():
+                 response.success = False
+                 response.message = "Agx_arm is not connected"
+@@ -1150,10 +1382,12 @@ class AgxArmRosNode(Node):
+ 
+     def _move_home_callback(self, request, response):
+         try:
++            if getattr(self, '_gravity', None) is not None and self._gravity.owns_arm is True:
++                raise ValueError('请先退出重力模式，再回零')
+             if not self._check_arm_ready():
+                 self.get_logger().warn("Agx_arm is not connected, cannot move to home position")
+-            elif not self.enable_flag:
+-                self.get_logger().warn("Agx_arm is not enabled, cannot move to home position")
++            elif not self._all_joints_enabled():
++                self.get_logger().warn("Fresh enabled feedback for all joints is required, cannot move to home position")
+             else:
+                 if self.is_mit_mode:
+                     self.agx_arm.move_js([0] * self.arm_joint_count)
+@@ -1166,6 +1400,13 @@ class AgxArmRosNode(Node):
+         return response
+ 
+     def _control_gate_callback(self, request, response):
++        if getattr(self, '_gravity', None) is not None and self._gravity.owns_arm is True:
++            if request.data:
++                response.success, response.message = False, '重力模式正在控制机械臂，请先退出'
++                return response
++            self._gravity.stop(time.monotonic())
++        elif not request.data and getattr(self, '_gravity', None) is not None:
++            self._gravity.stop(time.monotonic())
+         self.control_enabled = request.data
+         self._control_gate_block_logged = False
+         state = "opened" if request.data else "closed"
+@@ -1177,19 +1418,49 @@ class AgxArmRosNode(Node):
+     def _emergency_stop_callback(self, request, response):
+         """Emergency stop: use is_switch_seamlessly flag to decide MIT vs move_j."""
+         try:
++            if getattr(self, '_gravity', None) is not None and self._gravity.owns_arm is True:
++                self._gravity.stop(time.monotonic(), '已请求停止手拖并保持当前位置')
++                return response
++            if getattr(self, '_gravity', None) is not None:
++                self._gravity.stop(time.monotonic())
++            arm_status = self.agx_arm.get_arm_status()
++            if arm_status is None:
++                self.get_logger().warn("No control-mode feedback, refusing to seize control for hold")
++                return response
++            status_age = time.time() - arm_status.timestamp
++            if (not math.isfinite(status_age) or not 0.0 <= status_age <= 1.0
++                    or arm_status.msg.ctrl_mode != 1):
++                self.get_logger().warn("Hold requires fresh CAN control-mode feedback")
++                return response
++            # This service bypasses the external-control gate. Hold an already
++            # active gripper here so gate closure cannot discard its
++            # last hold command. Never activate an unknown/disabled gripper.
++            try:
++                self._hold_enabled_gripper()
++            except Exception as exc:
++                # A separate effector failure must not prevent holding the arm.
++                self.get_logger().warn(f"Gripper hold failed: {exc}")
++
+             if not self._check_arm_ready():
+                 self.get_logger().warn("Agx_arm is not connected, cannot perform emergency stop")
+                 return response
+-            if not self.enable_flag:
+-                self.get_logger().warn("Agx_arm is not enabled, cannot perform emergency stop")
++            if not self._all_joints_enabled():
++                self.get_logger().warn("Fresh enabled feedback for all joints is required, cannot perform emergency stop")
+                 return response
+ 
+-            js = self.agx_arm.get_joint_angles()
+-            if js is None or js.hz <= 0:
++            js = self._joint_feedback()
++            if js is None:
+                 self.get_logger().warn("No valid joint angles, cannot perform emergency stop")
+                 return response
+ 
++            age = time.time() - js.timestamp
++            if not math.isfinite(age) or not 0.0 <= age <= 0.5:
++                self.get_logger().warn("Joint angles expired, refusing a hold at a stale position")
++                return response
+             q = list(js.msg)
++            if len(q) != self.arm_joint_count or not all(math.isfinite(value) for value in q):
++                self.get_logger().warn("Invalid hold position, emergency stop command not sent")
++                return response
+             if not self.is_switch_seamlessly:
+                 self.agx_arm.move_js(q)
+                 self.is_mit_mode = True
+@@ -1201,8 +1472,33 @@ class AgxArmRosNode(Node):
+             self.get_logger().error(f"Emergency stop failed: {e}")
+         return response
+ 
++    def _hold_enabled_gripper(self):
++        """Best-effort hold based only on fresh, fault-free, enabled width feedback."""
++        if self.gripper is None:
++            return False
++        status = self.gripper.get_status()
++        if status is None:
++            return False
++        age = time.time() - status.timestamp
++        faults = ("voltage_too_low", "motor_overheating", "driver_overcurrent",
++                  "driver_overheating", "sensor_status", "driver_error_status")
++        if (not math.isfinite(age) or not 0.0 <= age <= 0.5
++                or status.mode != "width" or status.driver_enable_status is not True
++                or any(getattr(status, field, True) for field in faults)
++                or not math.isfinite(status.width) or not 0.0 <= status.width <= 0.1):
++            return False
++        # The SDK's ordinary width command does not require the set-zero flag.
++        # Holding the fresh measured width must not trigger or require zeroing.
++        force = self.gripper_default_effort
++        if not math.isfinite(force) or not 0.5 <= force <= 3.0:
++            return False
++        self.gripper.move(width=status.width, force=force)
++        return True
++
+     def _exit_teach_mode_callback(self, request, response):
+         try:
++            if getattr(self, '_gravity', None) is not None and self._gravity.owns_arm is True:
++                raise ValueError('请先退出重力模式')
+             arm_status = self.agx_arm.get_arm_status()
+             if not self.is_piper:
+                 self.get_logger().warn("exit teach mode just piper series supported")
+@@ -1245,6 +1541,8 @@ def main(args=None):
+     finally:
+         try:
+             if node is not None:
++                if getattr(node, '_gravity', None) is not None:
++                    node._gravity.stop(time.monotonic(), '驱动关闭，已请求位置保持')
+                 node.destroy_node()
+         finally:
+             rclpy.try_shutdown()
+diff --git a/src/agx_arm_ctrl/agx_arm_ctrl/effector/agx_gripper.py b/src/agx_arm_ctrl/agx_arm_ctrl/effector/agx_gripper.py
+index c91789b..3c00799 100644
+--- a/src/agx_arm_ctrl/agx_arm_ctrl/effector/agx_gripper.py
++++ b/src/agx_arm_ctrl/agx_arm_ctrl/effector/agx_gripper.py
+@@ -22,6 +22,7 @@ class GripperStatus:
+     homing_status: bool = False         # Homing/zero position status
+     hz: float = 0.0                     # Message receiving frequency
+     timestamp: float = 0.0              # Timestamp
++    mode: str = "unknown"               # Raw feedback units: width (m) / angle (rad)
+ 
+ 
+ @dataclass
+@@ -90,6 +91,7 @@ class AgxGripperWrapper:
+         
+         status = GripperStatus(
+             width=gs.msg.value,
++            mode=getattr(gs.msg, "mode", "unknown"),
+             force=gs.msg.force,
+             voltage_too_low=gs.msg.foc_status.voltage_too_low,
+             motor_overheating=gs.msg.foc_status.motor_overheating,
+@@ -200,4 +202,4 @@ class AgxGripperWrapper:
+             max_range_config=max_range_config,
+             teaching_friction=teaching_friction,
+             timeout=timeout
+-        )
+\ No newline at end of file
++        )
+diff --git a/src/agx_arm_ctrl/agx_arm_ctrl/gravity.py b/src/agx_arm_ctrl/agx_arm_ctrl/gravity.py
+new file mode 100644
+index 0000000..b508326
+--- /dev/null
++++ b/src/agx_arm_ctrl/agx_arm_ctrl/gravity.py
+@@ -0,0 +1,342 @@
++"""PiPER-X statics and a leased gravity session; no ROS/CAN at import.
++
++Panel operation and payload settings are described in common/tools/README.md.
++Uses the installed manufacturer's URDF, including the actual gripper and a
++user-specified point payload. SDK move_mit handles firmware torque encoding.
++"""
++from dataclasses import dataclass
++import math
++from pathlib import Path
++import xml.etree.ElementTree as ET
++
++import numpy as np
++from scipy.spatial.transform import Rotation
++
++
++JOINTS = tuple(f'joint{i}' for i in range(1, 7))
++SUPPORTED_PIPER_MODELS = ('piper', 'piper_h', 'piper_l', 'piper_x')
++MODEL_LIMITS = {
++    'piper': np.deg2rad([[-150, 150], [0, 180], [-170, 0], [-100, 100], [-70, 70], [-170, 170]]),
++    'piper_h': np.deg2rad([[-150, 150], [0, 180], [-170, 0], [-135, 135], [-89.5, 89.5], [-170, 170]]),
++    'piper_l': np.deg2rad([[-150, 150], [0, 180], [-170, 0], [-127, 127], [-89.5, 89.5], [-170, 170]]),
++    'piper_x': np.deg2rad([[-150, 150], [0, 180], [-170, 0], [-89, 89], [-89, 89], [-170, 170]]),
++}
++LIMITS = MODEL_LIMITS['piper_x']
++# J2 lower and J3 upper are the two zero-degree travel endpoints.
++FEEDBACK_MARGIN_LO = np.deg2rad([.2, 1., .2, .2, .2, .2])
++FEEDBACK_MARGIN_HI = np.deg2rad([.2, .2, 1., .2, .2, .2])
++FEEDBACK_MIN = LIMITS[:, 0] - FEEDBACK_MARGIN_LO
++FEEDBACK_MAX = LIMITS[:, 1] + FEEDBACK_MARGIN_HI
++
++
++def limits_for_model(arm_type='piper_x'):
++    if arm_type not in MODEL_LIMITS:
++        raise ValueError(f'重力模式仅支持 PiPER 系列：{", ".join(SUPPORTED_PIPER_MODELS)}')
++    return MODEL_LIMITS[arm_type]
++
++
++def check_gravity_angles(q, arm_type='piper_x'):
++    limits = limits_for_model(arm_type)
++    low = limits[:, 0] - FEEDBACK_MARGIN_LO
++    high = limits[:, 1] + FEEDBACK_MARGIN_HI
++    outside = np.flatnonzero((q < low) | (q > high))
++    if outside.size:
++        i = outside[0]
++        raise ValueError(f'J{i + 1} 实测 {math.degrees(q[i]):+.3f}° 超出补偿反馈范围 '
++                         f'[{math.degrees(low[i]):g}°, {math.degrees(high[i]):g}°]')
++
++
++# Conservative software ceilings, not manufacturer-rated continuous torques.
++TORQUE_LIMITS = np.array([12., 12., 10., 3., 2.5, 1.5])
++DAMPING = np.array([.8, .8, .6, .15, .15, .1])
++LEASE_SECONDS = .35
++FAULT_FIELDS = ('voltage_too_low', 'motor_overheating', 'driver_overcurrent',
++                'driver_overheating', 'collision_status', 'driver_error_status', 'stall_status')
++
++
++@dataclass(frozen=True)
++class Payload:
++    mass: float
++    com: tuple
++
++    @classmethod
++    def checked(cls, mass, com, confirmed):
++        if confirmed is not True:
++            raise ValueError('请先核对水平安装、原装夹爪和额外负载位置')
++        mass = float(mass)
++        com = tuple(float(v) for v in com)
++        if not math.isfinite(mass) or not 0 <= mass <= .5:
++            raise ValueError('此试验模式的额外负载范围为 0–500 g')
++        if len(com) != 3 or not all(math.isfinite(v) and abs(v) <= .3 for v in com):
++            raise ValueError('负载质心需为法兰坐标系下三个有效偏移，每项不超过 300 mm')
++        if mass > 0 and np.linalg.norm(com) < .001:
++            raise ValueError('请填写相机与支架整体质心离法兰中心的实际偏移')
++        return cls(mass, com)
++
++
++def _xyz(text):
++    values = np.array([float(v) for v in text.split()])
++    if values.shape != (3,) or not np.isfinite(values).all():
++        raise ValueError('URDF contains an invalid vector')
++    return values
++
++
++def _origin(element):
++    transform = np.eye(4)
++    if element is not None:
++        transform[:3, 3] = _xyz(element.get('xyz', '0 0 0'))
++        transform[:3, :3] = Rotation.from_euler('xyz', _xyz(element.get('rpy', '0 0 0'))).as_matrix()
++    return transform
++
++
++class GravityModel:
++    """Sum link COM Jacobians; equivalent to static inverse dynamics g(q)."""
++
++    def __init__(self, arm_file, gripper_file):
++        self.links, self.joints = {}, []
++        self.arm_type = None
++        for filename in (arm_file, gripper_file):
++            root = ET.parse(Path(filename)).getroot()
++            name = root.get('name')
++            if name not in SUPPORTED_PIPER_MODELS:
++                raise ValueError('重力模式仅接受 PiPER 系列模型（piper / piper_h / piper_l / piper_x）')
++            if self.arm_type is None:
++                self.arm_type = name
++            elif name != self.arm_type:
++                raise ValueError('机械臂与夹爪模型型号不一致')
++            for element in root.findall('link'):
++                inertia = element.find('inertial')
++                if inertia is not None:
++                    mass = float(inertia.find('mass').get('value'))
++                    if not math.isfinite(mass) or mass < 0:
++                        raise ValueError('模型质量无效')
++                    self.links[element.get('name')] = (mass, _origin(inertia.find('origin'))[:3, 3])
++            for element in root.findall('joint'):
++                axis = _xyz(element.find('axis').get('xyz')) if element.find('axis') is not None else np.array([0., 0., 1.])
++                if abs(np.linalg.norm(axis) - 1.) > 1e-6:
++                    raise ValueError('模型关节轴无效')
++                mimic = element.find('mimic')
++                self.joints.append(dict(name=element.get('name'), kind=element.get('type'),
++                    parent=element.find('parent').get('link'), child=element.find('child').get('link'),
++                    origin=_origin(element.find('origin')), axis=axis,
++                    mimic=None if mimic is None else (mimic.get('joint'), float(mimic.get('multiplier', '1')), float(mimic.get('offset', '0')))))
++        self.limits = limits_for_model(self.arm_type)
++        if tuple(j['name'] for j in self.joints if j['kind'] == 'revolute') != JOINTS:
++            raise ValueError('模型必须包含完整的 PiPER 六轴')
++        if not all(name in self.links for name in ('link1', 'link2', 'link3', 'link4', 'link5', 'link6', 'gripper_base')):
++            raise ValueError('模型缺少机械臂或原装夹爪惯性信息')
++
++    def evaluate(self, q, width, payload):
++        q = np.asarray(q, dtype=float)
++        if q.shape != (6,) or not np.isfinite(q).all() or not math.isfinite(width) or not 0 <= width <= .1:
++            raise ValueError('动力学输入无效')
++        positions = dict(zip(JOINTS, q), gripper=width)
++        transforms, ancestors = {'world': np.eye(4)}, {'world': []}
++        origins, axes = {}, {}
++        pending = self.joints.copy()
++        while pending:
++            progress = False
++            for joint in pending[:]:
++                if joint['parent'] not in transforms:
++                    continue
++                progress = True
++                pending.remove(joint)
++                frame = transforms[joint['parent']] @ joint['origin']
++                name, axis = joint['name'], joint['axis']
++                chain = ancestors[joint['parent']].copy()
++                value = positions.get(name, 0.)
++                if joint['mimic']:
++                    source, factor, offset = joint['mimic']
++                    value = positions[source] * factor + offset
++                motion = np.eye(4)
++                if joint['kind'] == 'revolute':
++                    origins[name], axes[name] = frame[:3, 3].copy(), frame[:3, :3] @ axis
++                    chain.append(name)
++                    motion[:3, :3] = Rotation.from_rotvec(axis * value).as_matrix()
++                elif joint['kind'] == 'prismatic':
++                    motion[:3, 3] = axis * value
++                elif joint['kind'] != 'fixed':
++                    raise ValueError('Unsupported model joint')
++                transforms[joint['child']] = frame @ motion
++                ancestors[joint['child']] = chain
++            if not progress:
++                raise ValueError('模型连杆关系不完整')
++        torque, potential = np.zeros(6), 0.
++        bodies = [(link, mass, center) for link, (mass, center) in self.links.items()]
++        bodies.append(('link6', payload.mass, np.asarray(payload.com)))
++        for link, mass, center in bodies:
++            frame = transforms[link]
++            world_com = frame[:3, :3] @ center + frame[:3, 3]
++            upward_force = np.array([0., 0., 9.81 * mass])
++            potential += mass * 9.81 * world_com[2]
++            for name in ancestors[link]:
++                torque[JOINTS.index(name)] += np.dot(np.cross(axes[name], world_com - origins[name]), upward_force)
++        return torque, potential
++
++
++class GravitySession:
++    """Driver-owned controller. All callbacks run on the driver's single executor.
++
++    read() supplies validated, timestamped hardware state; write(q,kp,kd,tau)
++    emits a complete six-joint frame; hold() requests current MOVE J and returns
++    its source timestamp. No enable, calibration, zero target or CAN ownership
++    change is performed here.
++    """
++    def __init__(self, model, read, write, hold, release_gripper=None):
++        self.release_gripper = release_gripper
++        self.manual_gripper = False
++        self.damping = DAMPING.copy()
++        self.model, self.read, self.write, self.hold = model, read, write, hold
++        self.state, self.detail, self.session_id = 'IDLE', '未开启重力补偿', ''
++        self.lease_id, self.lease_time, self.lease_stamp = '', -math.inf, -math.inf
++        self.started, self.last_tick, self.stop_after = 0., None, 0.
++        self.torque = [0.] * 6
++        self.error = ''
++        self._stop_fault = False
++
++    def _arm_type(self):
++        return getattr(self.model, 'arm_type', 'piper_x')
++
++    def _limits(self):
++        return getattr(self.model, 'limits', LIMITS)
++        self.hold_confirmed = False
++        self.revoked = []
++
++    @property
++    def owns_arm(self):
++        return self.state in ('STARTING', 'ACTIVE', 'STOPPING')
++
++    def heartbeat(self, session_id, stamp, wall, now):
++        if (not session_id or session_id in self.revoked or len(session_id) > 100 or not math.isfinite(stamp)
++                or not 0 <= wall - stamp <= LEASE_SECONDS):
++            return
++        if self.owns_arm and session_id != self.session_id:
++            return
++        if session_id == self.lease_id and stamp <= self.lease_stamp:
++            return
++        self.lease_id, self.lease_time, self.lease_stamp = session_id, now, stamp
++
++    def _validate(self, sample, *, entering=False):
++        q, velocity = np.asarray(sample['q']), np.asarray(sample['velocity'])
++        if q.shape != (6,) or velocity.shape != (6,) or not np.isfinite(q).all() or not np.isfinite(velocity).all():
++            raise ValueError('关节角度或速度无效')
++        check_gravity_angles(q, arm_type=self._arm_type())
++        if entering and np.any(np.abs(velocity) > .12):
++            raise ValueError('进入补偿前请保持静止（速度反馈上限 0.12 rad/s）')
++        expected = (1,) if entering else (1, 6) if self.state == 'STARTING' else (6,)
++        if sample['mode'] not in expected:
++            raise ValueError('运动模式发生变化，退出重力补偿')
++        torque, _ = self.model.evaluate(q, sample['width'], self.payload)
++        # Reject rather than silently under-compensate an unsupported posture.
++        if not np.isfinite(torque).all() or np.any(np.abs(torque) + self.damping * np.abs(velocity) > TORQUE_LIMITS):
++            raise ValueError('该姿态所需力矩超出试验上限，请换到更收拢的姿态')
++        return q, torque
++
++    def start(self, session_id, payload, now, *, damping_scale=(1.,) * 6, manual_gripper=False):
++        if self.owns_arm:
++            raise ValueError('已有重力控制或退出操作正在进行')
++        if session_id in self.revoked or session_id != self.lease_id or now - self.lease_time > LEASE_SECONDS:
++            raise ValueError('重力控制心跳尚未确认')
++        scale = np.asarray(damping_scale, dtype=float)
++        if scale.shape != (6,) or not np.isfinite(scale).all() or np.any((scale < .5) | (scale > 1.5)):
++            raise ValueError('每轴阻尼须在原值的 50% 至 150% 之间')
++        if manual_gripper and self.release_gripper is None:
++            raise ValueError('驱动不支持手拨夹爪')
++        self.manual_gripper = manual_gripper
++        self.damping = DAMPING * scale
++        self.payload = payload
++        sample = self.read()
++        q, _ = self._validate(sample, entering=True)
++        limits = self._limits()
++        self.entry_q, self.entry_stamp = np.clip(q, limits[:, 0], limits[:, 1]), sample['stamp']
++        self.session_id, self.started, self.last_tick = session_id, now, now
++        self.state, self.detail, self.error = 'STARTING', '正在平滑进入重力补偿', ''
++        self.release_after = None
++        if self.manual_gripper and sample['gripper_enabled']:
++            self.detail = '等待夹爪释放反馈，六轴保持位置模式'
++            try:
++                self.release_after = self.release_gripper()
++            except Exception as exc:
++                self.stop(now, f'夹爪释放请求失败：{exc}', fault=True)
++                raise
++        self._stop_fault = False
++        self.hold_confirmed = False
++
++    def stop(self, now, reason='已请求退出重力补偿', fault=False):
++        # Also cancel a lease whose start RPC is still queued. A late heartbeat
++        # or start must not re-open gravity after the operator already stopped.
++        for token in (self.lease_id, self.session_id if self.owns_arm else ''):
++            if token and token not in self.revoked:
++                self.revoked.append(token)
++        self.revoked = self.revoked[-64:]
++        self.lease_id = ''
++        if not self.owns_arm:
++            return
++        if self.state == 'STOPPING':
++            return
++        self.state, self.detail, self._stop_fault = 'STOPPING', reason, fault
++        self.stop_started, self.last_hold = now, now
++        try:
++            self.stop_after = self.hold()
++        except Exception as exc:
++            self.state, self.detail, self.error = 'FAULT', f'{reason}；位置保持未确认：{exc}', str(exc)
++
++    def tick(self, now):
++        if not self.owns_arm:
++            return
++        if self.state == 'STOPPING':
++            try:
++                sample = self.read()
++                if sample['mode'] == 1 and sample['stamp'] > self.stop_after:
++                    self.state = 'FAULT' if self._stop_fault else 'IDLE'
++                    self.hold_confirmed = True
++                    self.detail += '；已确认返回 CAN 位置模式，保持使能'
++                    return
++                if now - self.stop_started > 2.:
++                    raise ValueError('返回位置模式超时，请支撑机械臂并检查设备')
++                if now - self.last_hold >= .1:
++                    self.hold()
++                    self.last_hold = now
++            except Exception as exc:
++                self.state, self.detail, self.error = 'FAULT', str(exc), str(exc)
++            return
++        try:
++            if now - self.lease_time > LEASE_SECONDS or self.lease_id != self.session_id:
++                raise ValueError('界面心跳中断')
++            if self.last_tick is not None and not 0 <= now - self.last_tick <= .1:
++                raise ValueError('重力控制循环延迟')
++            self.last_tick = now
++            sample = self.read()
++            if self.release_after is not None:
++                if now - self.started > 1.:
++                    raise ValueError('夹爪释放未确认，请检查夹爪状态')
++                self._validate(sample, entering=True)
++                if sample['gripper_enabled'] or sample['gripper_stamp'] <= self.release_after:
++                    return
++                self.entry_q = np.clip(sample['q'], self._limits()[:, 0], self._limits()[:, 1])
++                self.entry_stamp, self.started = sample['stamp'], now
++                self.release_after = None
++            if self.manual_gripper and sample['gripper_enabled']:
++                raise ValueError('手拨期间夹爪重新使能，已退出手拖')
++            q, torque = self._validate(sample)
++            alpha = min(1., max(0., (now - self.started) / 1.))
++            # Keep a bounded spring at the entry pose while switching to MIT,
++            # then remove it smoothly; gravity feed-forward is present throughout.
++            kp = 10. * (1. - alpha)
++            spring = kp * (self.entry_q - q)
++            if np.any(np.abs(torque + spring) + self.damping * np.abs(sample['velocity']) > TORQUE_LIMITS):
++                raise ValueError('进入重力模式时偏离起始姿态过大')
++            if now - self.started > 1.5 and sample['mode'] != 6:
++                raise ValueError('MIT 模式反馈未确认')
++            limits = self._limits()
++            self.write(self.entry_q if kp else np.clip(q, limits[:, 0], limits[:, 1]), kp, self.damping, torque)
++            self.torque = torque.tolist()
++            if alpha == 1. and sample['mode'] == 6 and sample['stamp'] > self.entry_stamp:
++                self.state, self.detail = 'ACTIVE', '重力补偿已开启，可缓慢手推机械臂'
++        except Exception as exc:
++            self.error = str(exc)
++            self.stop(now, str(exc), fault=True)
++
++    def status(self):
++        return dict(state=self.state, detail=self.detail, session_id=self.session_id,
++                    lease_id=self.lease_id, manual_gripper=self.manual_gripper, hold_confirmed=self.hold_confirmed, torque=self.torque, error=self.error, available=self.model is not None)
+diff --git a/src/agx_arm_ctrl/package.xml b/src/agx_arm_ctrl/package.xml
+index 03fb6a4..7279c73 100644
+--- a/src/agx_arm_ctrl/package.xml
++++ b/src/agx_arm_ctrl/package.xml
+@@ -8,10 +8,14 @@
+   <license>Apache-2.0</license>
+ 
+   <depend>rclpy</depend>
++  <depend>rcl_interfaces</depend>
+   <depend>sensor_msgs</depend>
+   <depend>diagnostic_msgs</depend>
+   <depend>geometry_msgs</depend>
+   <depend>std_srvs</depend>
++  <depend>std_msgs</depend>
++  <exec_depend>agx_arm_description</exec_depend>
++  <exec_depend>python3-numpy</exec_depend>
+   <depend>builtin_interfaces</depend>
+   <depend>agx_arm_msgs</depend>
+   <depend>launch</depend>
+diff --git a/src/agx_arm_ctrl/test/test_gravity.py b/src/agx_arm_ctrl/test/test_gravity.py
+new file mode 100644
+index 0000000..8434838
+--- /dev/null
++++ b/src/agx_arm_ctrl/test/test_gravity.py
+@@ -0,0 +1,269 @@
++"""Offline physics and gravity lifecycle checks; no ROS nodes or CAN devices."""
++from pathlib import Path
++import sys
++import xml.etree.ElementTree as ET
++
++import numpy as np
++import pytest
++
++sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
++from agx_arm_ctrl.gravity import GravityModel, GravitySession, Payload, TORQUE_LIMITS, DAMPING
++
++
++@pytest.fixture
++def model():
++    root = Path(__file__).resolve().parents[2] / 'agx_arm_description/agx_arm_urdf/piper_x/urdf'
++    return GravityModel(root / 'piper_x_description.urdf', root / 'piper_x_with_gripper_description.xacro')
++
++
++def test_gravity_matches_potential_gradient_at_multiple_poses(model):
++    rng = np.random.default_rng(17)
++    payload = Payload.checked(.11, [.015, -.02, .06], True)
++    for _ in range(12):
++        q = rng.uniform([-.8, .2, -2., -.8, -.8, -.8], [.8, 2., -.2, .8, .8, .8])
++        width = rng.uniform(0, .1)
++        torque, _ = model.evaluate(q, width, payload)
++        numerical = []
++        for delta in np.eye(6) * 1e-6:
++            numerical.append((model.evaluate(q + delta, width, payload)[1]
++                              - model.evaluate(q - delta, width, payload)[1]) / 2e-6)
++        np.testing.assert_allclose(torque, numerical, atol=2e-8)
++
++
++def test_arm_gravity_matches_independent_kdl_inverse_dynamics(model):
++    import PyKDL as kdl
++    model.links = {name: body for name, body in model.links.items() if name.startswith('link')}
++    chain = kdl.Chain()
++    for joint in model.joints:
++        if joint['kind'] != 'revolute':
++            continue
++        frame = joint['origin']
++        rotation = kdl.Rotation(*frame[:3, :3].flatten())
++        translation = kdl.Vector(*frame[:3, 3])
++        axis = rotation * kdl.Vector(*joint['axis'])
++        kdl_joint = kdl.Joint(joint['name'], translation, axis, kdl.Joint.RotAxis)
++        mass, center = model.links[joint['child']]
++        inertia = kdl.RigidBodyInertia(mass, kdl.Vector(*center))
++        chain.addSegment(kdl.Segment(joint['child'], kdl_joint, kdl.Frame(rotation, translation), inertia))
++    solver = kdl.ChainDynParam(chain, kdl.Vector(0, 0, -9.81))
++    for q in (np.zeros(6), np.array([.2, .7, -1.2, .3, -.4, .1]), np.array([-.5, 1.8, -2., -.6, .5, -.4])):
++        joints, result = kdl.JntArray(6), kdl.JntArray(6)
++        for i, value in enumerate(q):
++            joints[i] = value
++        assert solver.JntToGravity(joints, result) == 0
++        torque, _ = model.evaluate(q, .05, Payload(0., (0., 0., 0.)))
++        np.testing.assert_allclose(torque, [result[i] for i in range(6)], atol=1e-9)
++
++
++def test_payload_scales_linearly_and_uses_last_link_axes(model):
++    q = [.1, .6, -.8, .2, .4, .3]
++    baseline = model.evaluate(q, .05, Payload(0., (0., 0., 0.)))[0]
++    one = model.evaluate(q, .05, Payload(.11, (.03, .01, .06)))[0]
++    two = model.evaluate(q, .05, Payload(.22, (.03, .01, .06)))[0]
++    np.testing.assert_allclose(two - baseline, 2 * (one - baseline), atol=1e-12)
++    assert abs(one[5] - baseline[5]) > .001  # Offset camera affects the final joint too.
++
++
++@pytest.mark.parametrize('mass,com,confirmed', [(.11, (0,0,0), True), (.11, (0,0,.06), False),
++    (float('nan'), (0,0,.06), True), (.6, (0,0,.06), True), (-.1, (0,0,.06), True),
++    (.11, (0,0,float('nan')), True), (.11, (0,.5,.06), True)])
++def test_unknown_or_invalid_payload_is_rejected(mass, com, confirmed):
++    with pytest.raises(ValueError):
++        Payload.checked(mass, com, confirmed)
++
++
++class Rig:
++    def __init__(self, model):
++        self.now = 10.
++        self.q = np.array([.1, .6, -.8, .2, .4, .1])
++        self.velocity = np.zeros(6)
++        self.mode, self.stamp = 1, self.now
++        self.frames, self.holds = [], []
++        self.failure = None
++        self.session = GravitySession(model, self.read, self.write, self.hold)
++
++    def read(self):
++        if self.failure:
++            raise ValueError(self.failure)
++        return dict(q=self.q.copy(), velocity=self.velocity.copy(), width=.05, mode=self.mode, stamp=self.stamp)
++
++    def write(self, q, kp, kd, torque):
++        self.frames.append((np.array(q), kp, np.array(kd), np.array(torque)))
++        self.mode = 6
++
++    def hold(self):
++        self.holds.append(self.q.copy())
++        self.mode = 1
++        return self.stamp
++
++    def heartbeat(self, token='one'):
++        self.session.heartbeat(token, self.now, self.now, self.now)
++
++    def start(self):
++        self.heartbeat()
++        self.session.start('one', Payload.checked(.11, [0,0,.06], True), self.now)
++
++    def step(self, count=1, heartbeat=True):
++        for _ in range(count):
++            self.now += .01
++            self.stamp = self.now
++            if heartbeat:
++                self.heartbeat()
++            self.session.tick(self.now)
++
++
++def test_start_is_explicit_and_removes_entry_stiffness_smoothly(model):
++    rig = Rig(model)
++    rig.step(10, heartbeat=False)
++    assert rig.frames == rig.holds == []
++    rig.start()
++    assert not rig.frames
++    rig.step(110)
++    assert rig.session.state == 'ACTIVE'
++    gains = [frame[1] for frame in rig.frames]
++    assert gains[0] > 9 and gains[-1] == 0
++    assert all(b <= a for a, b in zip(gains, gains[1:]))
++    assert all(np.all(np.abs(frame[3]) <= TORQUE_LIMITS) for frame in rig.frames)
++    assert all(np.array_equal(frame[2], DAMPING) for frame in rig.frames)
++
++
++def test_exit_holds_current_dragged_pose_and_never_resumes(model):
++    rig = Rig(model)
++    rig.start()
++    rig.step(110)
++    rig.q += [.1, .1, -.1, .1, .1, .1]
++    rig.session.stop(rig.now)
++    np.testing.assert_equal(rig.holds[-1], rig.q)
++    count = len(rig.frames)
++    rig.step(100)
++    assert rig.session.state == 'IDLE'
++    assert len(rig.frames) == count
++
++
++@pytest.mark.parametrize('failure', ['lease', 'delay', 'limit', 'feedback', 'mode', 'torque'])
++def test_failure_stops_torque_and_requests_hold(model, failure):
++    rig = Rig(model)
++    rig.start()
++    rig.step(110)
++    if failure == 'lease':
++        rig.step(40, heartbeat=False)
++    else:
++        if failure == 'delay':
++            rig.now += .2
++        elif failure == 'limit':
++            rig.q[1] = np.deg2rad(-1.01)
++        elif failure == 'feedback':
++            rig.failure = '六轴反馈过期'
++        elif failure == 'mode':
++            rig.mode = 1
++        else:
++            rig.session.model = type('HighTorque', (), {'evaluate': lambda self, *args: (np.full(6, 100.), 0.)})()
++        rig.step()
++    assert rig.holds
++    assert rig.session.state in ('STOPPING', 'FAULT')
++    count = len(rig.frames)
++    rig.step(30)
++    assert rig.session.state == 'FAULT'
++    assert len(rig.frames) == count
++
++
++
++def test_drag_with_j6_speed_and_j3_zero_residual(model):
++    rig = Rig(model)
++    rig.q[2] = np.deg2rad(.14)
++    rig.velocity[5] = .924
++    with pytest.raises(ValueError, match='静止'):
++        rig.start()
++    rig.velocity[5] = 0
++    rig.start()
++    rig.step(110)
++    # The reported speed must not cause a hold, including near J6's endpoint.
++    for sign in (-1, 1):
++        rig.q[5] = np.deg2rad(sign * 169.5)
++        rig.velocity[5] = sign * .924
++        rig.step()
++        assert rig.session.state == 'ACTIVE'
++    assert not rig.holds
++
++
++def test_cancelled_lease_cannot_start_from_delayed_rpc_or_heartbeat(model):
++    rig = Rig(model)
++    rig.heartbeat()
++    rig.session.stop(rig.now)
++    rig.now += .01
++    rig.heartbeat()
++    with pytest.raises(ValueError, match='心跳'):
++        rig.session.start('one', Payload.checked(.11, [0,0,.06], True), rig.now)
++    assert not rig.frames
++
++
++def test_replayed_heartbeat_does_not_refresh_lease(model):
++    rig = Rig(model)
++    rig.start()
++    stamp = rig.now
++    rig.step(20, heartbeat=False)
++    before = rig.session.lease_time
++    rig.session.heartbeat('one', stamp, rig.now, rig.now)
++    assert rig.session.lease_time == before
++
++
++def test_mode_confirmation_must_arrive_after_start(model):
++    rig = Rig(model)
++    rig.write = lambda *args: None
++    rig.session.write = rig.write
++    rig.start()
++    rig.step(160)
++    assert rig.session.state in ('STOPPING', 'FAULT')
++    assert rig.holds
++
++
++@pytest.mark.parametrize('extra_mass', [0., .11])
++def test_enter_at_home_then_settle_across_zero_endpoint(model, extra_mass):
++    rig = Rig(model)
++    rig.q[:] = 0.
++    rig.heartbeat()
++    rig.session.start('one', Payload(extra_mass, (0., 0., .06)), rig.now)
++    rig.q[1:3] = np.deg2rad([-.75, .9])
++    rig.step(110)
++    assert rig.session.state == 'ACTIVE'
++    assert all(np.all(frame[0][1:3] == 0) for frame in rig.frames)
++    rig.q[2] = np.deg2rad(1.01)
++    rig.step()
++    assert 'J3 实测 +1.010°' in rig.session.detail
++    assert not rig.session.status()['hold_confirmed']
++    rig.step()
++    assert rig.session.status()['hold_confirmed']
++
++
++def test_manual_gripper_waits_for_new_disabled_feedback_and_uses_selected_kd(model):
++    rig = Rig(model)
++    grip = dict(gripper_enabled=True, gripper_stamp=rig.now)
++    releases = []
++    def release():
++        releases.append(rig.now)
++        return rig.now
++    rig.session = GravitySession(model, lambda: dict(rig.read(), **grip), rig.write, rig.hold, release)
++    rig.heartbeat()
++    scales = np.array([.5, .8, 1., 1.1, 1.5, .9])
++    rig.session.start('one', Payload(0., (0, 0, 0)), rig.now, damping_scale=scales, manual_gripper=True)
++    rig.step(4)
++    grip['gripper_enabled'] = False
++    rig.step(3)
++    assert len(releases) == 1 and not rig.frames
++    grip['gripper_stamp'] = rig.now
++    rig.step(110)
++    assert rig.session.state == 'ACTIVE'
++    np.testing.assert_allclose(rig.frames[-1][2], DAMPING * scales)
++    grip['gripper_enabled'] = True
++    rig.step()
++    assert rig.holds and rig.session.state == 'STOPPING'
++
++
++@pytest.mark.parametrize('scale', [[1.] * 5, [float('nan')] * 6, [0.] * 6, [1.6] * 6])
++def test_bad_damping_cannot_release_gripper_or_enter_mit(model, scale):
++    rig = Rig(model)
++    rig.session.release_gripper = lambda: pytest.fail('invalid configuration released gripper')
++    rig.heartbeat()
++    with pytest.raises(ValueError, match='阻尼'):
++        rig.session.start('one', Payload(0., (0, 0, 0)), rig.now, damping_scale=scale, manual_gripper=True)
++    assert not rig.frames
+diff --git a/src/agx_arm_ctrl/test/test_motor_status.py b/src/agx_arm_ctrl/test/test_motor_status.py
+index ba43d18..1214599 100644
+--- a/src/agx_arm_ctrl/test/test_motor_status.py
++++ b/src/agx_arm_ctrl/test/test_motor_status.py
+@@ -1,15 +1,20 @@
+ """Motor-status freshness checks without constructing a ROS node or connecting hardware."""
+ 
+ import importlib.util
++import sys
+ from pathlib import Path
+-from types import SimpleNamespace
++from types import SimpleNamespace, MethodType
+ from unittest.mock import Mock
+ 
++import pytest
++
+ from builtin_interfaces.msg import Time
+ from diagnostic_msgs.msg import DiagnosticStatus
++from sensor_msgs.msg import JointState
+ 
+ 
+ _source = Path(__file__).resolve().parents[1] / "agx_arm_ctrl" / "agx_arm_ctrl_single_node.py"
++sys.path.insert(0, str(_source.parents[1]))
+ _spec = importlib.util.spec_from_file_location("agx_arm_motor_status_test_module", _source)
+ driver = importlib.util.module_from_spec(_spec)
+ _spec.loader.exec_module(driver)
+@@ -48,3 +53,527 @@ def test_frame_cached_during_publish_is_fresh(monkeypatch):
+     driver.AgxArmRosNode._publish_status(node)
+     statuses = node.motor_status_pub.publish.call_args.args[0].status
+     assert [status.level for status in statuses] == [DiagnosticStatus.OK] * 2
++    for status in statuses:
++        values = {item.key: item.value for item in status.values}
++        assert float(values['source_timestamp']) > 10.0
++
++
++def test_cached_source_timestamp_is_exposed_and_not_replaced(monkeypatch):
++    monkeypatch.setattr(driver.time, "time", lambda: 10.0)
++    node = Mock()
++    node.get_clock.return_value.now.return_value.to_msg.return_value = Time()
++    node.arm_joint_names = ["joint1"]
++    node.can_port = "can0"
++    node._STATUS_TIMEOUT_S = 2.0
++    node.agx_arm.get_driver_states.return_value = make_driver_state(5.0)
++    node.agx_arm.is_ok.return_value = False
++    driver.AgxArmRosNode._publish_status(node)
++    status = node.motor_status_pub.publish.call_args.args[0].status[0]
++    values = {item.key: item.value for item in status.values}
++    assert status.level == DiagnosticStatus.STALE
++    assert values['source_timestamp'] == '5.0'
++    assert values['enabled'] == 'unknown'
++
++
++def test_software_hold_rejects_stale_pose_and_other_control_modes(monkeypatch):
++    monkeypatch.setattr(driver.time, "time", lambda: 10.0)
++    for pose_time, mode_time, mode in ((8.0, 10.0, 1), (10.0, 8.0, 1), (10.0, 10.0, 2)):
++        node = Mock()
++        node._check_arm_ready.return_value = True
++        node.enable_flag = True
++        node.arm_joint_count = 6
++        node.is_switch_seamlessly = True
++        node._joint_feedback.return_value = SimpleNamespace(timestamp=pose_time, hz=100, msg=[0.] * 6)
++        node.agx_arm.get_arm_status.return_value = SimpleNamespace(timestamp=mode_time, msg=SimpleNamespace(ctrl_mode=mode))
++        driver.AgxArmRosNode._emergency_stop_callback(node, None, object())
++        node.agx_arm.move_j.assert_not_called()
++        node.agx_arm.move_js.assert_not_called()
++
++
++def test_software_hold_uses_fresh_measured_pose(monkeypatch):
++    monkeypatch.setattr(driver.time, "time", lambda: 10.0)
++    node = Mock()
++    node._check_arm_ready.return_value = True
++    node.enable_flag = True
++    node.arm_joint_count = 6
++    node.is_switch_seamlessly = True
++    pose = [0.1, 0.2, -0.3, 0.4, 0.5, 0.6]
++    node._joint_feedback.return_value = SimpleNamespace(timestamp=9.9, hz=100, msg=pose)
++    node.agx_arm.get_arm_status.return_value = SimpleNamespace(timestamp=9.9, msg=SimpleNamespace(ctrl_mode=1))
++    driver.AgxArmRosNode._emergency_stop_callback(node, None, object())
++    node.agx_arm.move_j.assert_called_once_with(pose)
++    node.agx_arm.move_js.assert_not_called()
++
++
++def test_resolved_firmware_parameters_are_readonly_and_preserve_provenance():
++    node = Mock()
++    node.firmware_profile = 'v189'
++    node.firmware_version = 'S-V1.8-9'
++    node.fw_version = ''
++    driver.AgxArmRosNode._declare_resolved_firmware(node)
++    values = {call.args[0]: call.args[1] for call in node.declare_parameter.call_args_list}
++    assert values == dict(resolved_fw_version='v189', resolved_firmware_version='S-V1.8-9', firmware_source='detected')
++    assert all(call.args[2].read_only for call in node.declare_parameter.call_args_list)
++
++
++def test_manual_startup_speed_updates_cache_without_any_mode_write():
++    node = Mock()
++    node.speed_percent, node.auto_enable, node.is_piper = 10, False, True
++    node.agx_arm._msg_mode = SimpleNamespace(move_spd_rate_ctrl=50)
++    driver.AgxArmRosNode._configure_startup_speed(node)
++    assert node.agx_arm._msg_mode.move_spd_rate_ctrl == 10
++    node.agx_arm.set_speed_percent.assert_not_called()
++    node.agx_arm._set_mode.assert_not_called()
++
++
++def test_manual_can_recovery_never_reenables_or_reopens_gate(monkeypatch):
++    monkeypatch.setattr(driver.rclpy, "ok", Mock(side_effect=[True, True, False]))
++    monkeypatch.setattr(driver.time, "sleep", lambda seconds: None)
++    node = Mock()
++    node.pub_rate = 200
++    node.auto_enable = False
++    node.enable_flag = True
++    node.control_enabled = True
++    node.control_ready = True
++    node.agx_arm.is_ok.side_effect = [False, True]
++    driver.AgxArmRosNode._publish_thread(node)
++    node._enable_arm.assert_not_called()
++    assert node.control_enabled is False
++
++
++def test_auto_enable_can_recovery_preserves_opted_in_behavior(monkeypatch):
++    monkeypatch.setattr(driver.rclpy, "ok", Mock(side_effect=[True, True, False]))
++    monkeypatch.setattr(driver.time, "sleep", lambda seconds: None)
++    node = Mock()
++    node.pub_rate = 200
++    node.auto_enable = True
++    node.enable_flag = True
++    node.enable_timeout = 5.0
++    node.agx_arm.is_ok.side_effect = [False, True]
++    node._enable_arm.return_value = True
++    driver.AgxArmRosNode._publish_thread(node)
++    node._enable_arm.assert_called_once_with(True, timeout=5.0)
++
++
++def make_gripper_state(**overrides):
++    values = dict(timestamp=9.9, mode='width', driver_enable_status=True,
++                  homing_status=True, width=.045, voltage_too_low=False,
++                  motor_overheating=False, driver_overcurrent=False,
++                  driver_overheating=False, sensor_status=False, driver_error_status=False)
++    values.update(overrides)
++    return SimpleNamespace(**values)
++
++
++def test_hold_does_not_enable_or_move_unverified_gripper(monkeypatch):
++    monkeypatch.setattr(driver.time, 'time', lambda: 10.0)
++    invalid = [dict(timestamp=8.0), dict(timestamp=10.1), dict(timestamp=float('nan')),
++               dict(mode='angle'), dict(mode='unknown'), dict(driver_enable_status=False),
++               dict(driver_enable_status=None), dict(width=float('nan')),
++               dict(width=float('inf')), dict(width=-.001), dict(width=.101)]
++    invalid.extend({field: True} for field in (
++        'voltage_too_low', 'motor_overheating', 'driver_overcurrent',
++        'driver_overheating', 'sensor_status', 'driver_error_status'))
++    for overrides in invalid:
++        node = Mock()
++        node.gripper_default_effort = 1.0
++        node.gripper.get_status.return_value = make_gripper_state(**overrides)
++        assert driver.AgxArmRosNode._hold_enabled_gripper(node) is False
++        node.gripper.move.assert_not_called()
++
++
++def test_hold_uses_measured_width_without_requiring_or_setting_zero(monkeypatch):
++    monkeypatch.setattr(driver.time, 'time', lambda: 10.0)
++    for homing in (False, True):
++        node = Mock()
++        node.gripper_default_effort = 1.0
++        node.gripper.get_status.return_value = make_gripper_state(width=.0986, homing_status=homing)
++        assert driver.AgxArmRosNode._hold_enabled_gripper(node) is True
++        node.gripper.move.assert_called_once_with(width=.0986, force=1.0)
++        node.gripper.calibrate.assert_not_called()
++        node.gripper.disable.assert_not_called()
++        node.agx_arm.enable.assert_not_called()
++        node.agx_arm.move_j.assert_not_called()
++
++
++def test_stop_holds_enabled_gripper_even_after_gate_closed(monkeypatch):
++    monkeypatch.setattr(driver.time, 'time', lambda: 10.0)
++    node = Mock()
++    node.control_enabled = False
++    node.enable_flag = True
++    node.arm_joint_count = 6
++    node.is_switch_seamlessly = True
++    node._check_arm_ready.return_value = True
++    node._hold_enabled_gripper = MethodType(driver.AgxArmRosNode._hold_enabled_gripper, node)
++    node.gripper_default_effort = 1.0
++    node.gripper.get_status.return_value = make_gripper_state(homing_status=False)
++    node._joint_feedback.return_value = SimpleNamespace(timestamp=9.9, hz=100, msg=[0.] * 6)
++    node.agx_arm.get_arm_status.return_value = SimpleNamespace(timestamp=9.9, msg=SimpleNamespace(ctrl_mode=1))
++    driver.AgxArmRosNode._emergency_stop_callback(node, None, object())
++    node.gripper.move.assert_called_once_with(width=.045, force=1.0)
++    node.agx_arm.move_j.assert_called_once_with([0.] * 6)
++
++
++def test_gripper_error_does_not_prevent_arm_hold(monkeypatch):
++    monkeypatch.setattr(driver.time, 'time', lambda: 10.0)
++    node = Mock()
++    node.enable_flag = True
++    node.arm_joint_count = 6
++    node.is_switch_seamlessly = True
++    node._check_arm_ready.return_value = True
++    node._hold_enabled_gripper.side_effect = RuntimeError('gripper disconnected')
++    node._joint_feedback.return_value = SimpleNamespace(timestamp=9.9, hz=100, msg=[0.] * 6)
++    node.agx_arm.get_arm_status.return_value = SimpleNamespace(timestamp=9.9, msg=SimpleNamespace(ctrl_mode=1))
++    driver.AgxArmRosNode._emergency_stop_callback(node, None, object())
++    node.agx_arm.move_j.assert_called_once_with([0.] * 6)
++
++
++def test_startup_safety_configuration_cannot_be_changed_after_loading():
++    node = Mock()
++    driver.AgxArmRosNode._declare_parameters(node)
++    declarations = {call.args[0]: call.args for call in node.declare_parameter.call_args_list}
++    for name in ('arm_type', 'can_port', 'fast_mode', 'speed_percent', 'auto_enable', 'effector_type', 'fw_version'):
++        assert declarations[name][2].read_only is True
++
++
++def make_pair_feedback_node(stamps=(9.7, 9.8, 9.9)):
++    node = Mock()
++    node.is_piper = True
++    node.arm_joint_count = 6
++    node.agx_arm._parser = SimpleNamespace(
++        joint_12=SimpleNamespace(timestamp=stamps[0], msg=SimpleNamespace(joint_1=.1, joint_2=.2)),
++        joint_34=SimpleNamespace(timestamp=stamps[1], msg=SimpleNamespace(joint_3=-.3, joint_4=.4)),
++        joint_56=SimpleNamespace(timestamp=stamps[2], msg=SimpleNamespace(joint_5=.5, joint_6=.6)),
++    )
++    node._joint_feedback = MethodType(driver.AgxArmRosNode._joint_feedback, node)
++    return node
++
++
++def test_complete_pair_feedback_uses_oldest_timestamp_and_copied_values(monkeypatch):
++    monkeypatch.setattr(driver.time, 'time', lambda: 10.)
++    node = make_pair_feedback_node()
++    sample = node._joint_feedback()
++    assert sample.timestamp == 9.7
++    assert sample.msg == [.1, .2, -.3, .4, .5, .6]
++    node.agx_arm._parser.joint_12.msg.joint_1 = .9
++    assert sample.msg[0] == .1
++    node.agx_arm.get_joint_angles.assert_not_called()
++
++
++def test_missing_pair_never_publishes_zero_filled_pose_or_holds_it(monkeypatch):
++    monkeypatch.setattr(driver.time, 'time', lambda: 10.)
++    for missing in ('joint_12', 'joint_34', 'joint_56'):
++        node = make_pair_feedback_node()
++        setattr(node.agx_arm._parser, missing, None)
++        # Even a plausible fresh aggregate must never be used as a fallback.
++        node.agx_arm.get_joint_angles.return_value = SimpleNamespace(timestamp=9.9, hz=100, msg=[0.] * 6)
++        assert node._joint_feedback() is None
++        assert driver.AgxArmRosNode._check_arm_ready(node) is False
++        driver.AgxArmRosNode._publish_joint_states(node)
++        node.joint_states_pub.publish.assert_not_called()
++        node.enable_flag = True
++        node.is_switch_seamlessly = True
++        node._check_arm_ready.return_value = True
++        node.agx_arm.get_arm_status.return_value = SimpleNamespace(timestamp=9.9, msg=SimpleNamespace(ctrl_mode=1))
++        driver.AgxArmRosNode._emergency_stop_callback(node, None, object())
++        node.agx_arm.move_j.assert_not_called()
++        node.agx_arm.move_js.assert_not_called()
++        node.agx_arm.get_joint_angles.assert_not_called()
++
++
++def test_recent_last_pair_cannot_mask_stale_first_or_middle_pair(monkeypatch):
++    monkeypatch.setattr(driver.time, 'time', lambda: 10.)
++    for stamps in ((8., 9.9, 9.9), (9.9, 8., 9.9)):
++        node = make_pair_feedback_node(stamps)
++        assert node._joint_feedback() is None
++        driver.AgxArmRosNode._publish_joint_states(node)
++        node.joint_states_pub.publish.assert_not_called()
++        node.enable_flag = True
++        node.is_switch_seamlessly = True
++        node._check_arm_ready.return_value = True
++        node.agx_arm.get_arm_status.return_value = SimpleNamespace(timestamp=9.9, msg=SimpleNamespace(ctrl_mode=1))
++        driver.AgxArmRosNode._emergency_stop_callback(node, None, object())
++        node.agx_arm.move_j.assert_not_called()
++
++
++def test_invalid_pair_timestamp_or_angle_is_rejected(monkeypatch):
++    monkeypatch.setattr(driver.time, 'time', lambda: 10.)
++    for value in (float('nan'), float('inf'), 0., 10.1):
++        node = make_pair_feedback_node()
++        node.agx_arm._parser.joint_34.timestamp = value
++        assert node._joint_feedback() is None
++    node = make_pair_feedback_node()
++    node.agx_arm._parser.joint_12.msg.joint_2 = float('nan')
++    assert node._joint_feedback() is None
++    node.agx_arm._parser = None
++    assert node._joint_feedback() is None
++
++
++def test_feedback_publisher_preserves_oldest_pair_timestamp(monkeypatch):
++    monkeypatch.setattr(driver.time, 'time', lambda: 10.)
++    node = make_pair_feedback_node()
++    node.arm_joint_names = [f'joint{i}' for i in range(1, 7)]
++    node._get_gripper_joint_data.return_value = []
++    node._get_hand_joint_data.return_value = []
++    node.agx_arm.get_motor_states.return_value = SimpleNamespace(msg=SimpleNamespace(velocity=0., torque=0.))
++    node._float_to_ros_time = MethodType(driver.AgxArmRosNode._float_to_ros_time, node)
++    driver.AgxArmRosNode._publish_joint_states(node)
++    msg = node.joint_states_pub.publish.call_args.args[0]
++    assert msg.header.stamp.sec == 9
++    assert abs(msg.header.stamp.nanosec / 1e9 - .7) < 1e-8
++    assert list(msg.position) == [.1, .2, -.3, .4, .5, .6]
++
++
++def make_move_j_node(*, gate_open=True):
++    """Exercise the real callback and gate without initializing ROS or CAN."""
++    node = Mock()
++    node.arm_joint_names = [f'joint{i}' for i in range(1, 7)]
++    node.arm_joint_count = 6
++    node.control_ready = True
++    node.enable_flag = True
++    node.control_enabled = gate_open
++    node._control_gate_block_logged = False
++    node._check_arm_ready.return_value = True
++    node.gripper_default_effort = 1.0
++    node.is_mit_mode = True
++    for name in ('_check_can_control', '_safe_get_value', '_control_gripper_joint'):
++        setattr(node, name, MethodType(getattr(driver.AgxArmRosNode, name), node))
++    attach_enable_feedback(node, driver.time.time())
++    return node
++
++
++def attach_enable_feedback(node, timestamp):
++    node._ENABLE_FEEDBACK_TIMEOUT_S = driver.AgxArmRosNode._ENABLE_FEEDBACK_TIMEOUT_S
++    node._all_joints_enabled = MethodType(driver.AgxArmRosNode._all_joints_enabled, node)
++    samples = {index: make_driver_state(timestamp) for index in range(1, node.arm_joint_count + 1)}
++    node.agx_arm.get_driver_states.side_effect = samples.get
++    return samples
++
++
++def test_move_j_combined_target_preserves_six_axes_and_gripper_units():
++    pose = [.1, .2, -.3, .4, .5, .6]
++    targets = dict(zip([f'joint{i}' for i in range(1, 7)], pose))
++    targets['gripper'] = .037
++    # The callback must match names, including when a publisher reorders them.
++    for names in (list(targets), ['joint3', 'gripper', 'joint1', 'joint6', 'joint2', 'joint5', 'joint4']):
++        node = make_move_j_node()
++        msg = JointState(name=names, position=[targets[name] for name in names],
++                         effort=[1.25 if name == 'gripper' else 0.0 for name in names])
++        driver.AgxArmRosNode._move_j_callback(node, msg)
++        node.agx_arm.move_j.assert_called_once_with(pose)
++        node.agx_arm.move_js.assert_not_called()
++        node.gripper.move.assert_called_once_with(width=.037, force=1.25)
++        assert node.is_mit_mode is False
++        node.agx_arm.calibrate_joint.assert_not_called()
++        node.gripper.calibrate.assert_not_called()
++
++
++def test_move_j_gripper_only_never_sends_six_axis_zero_targets():
++    node = make_move_j_node()
++    msg = JointState(name=['gripper'], position=[.025], effort=[.75])
++    driver.AgxArmRosNode._move_j_callback(node, msg)
++    node.gripper.move.assert_called_once_with(width=.025, force=.75)
++    node.agx_arm.move_j.assert_not_called()
++    node.agx_arm.move_js.assert_not_called()
++
++
++def test_move_j_closed_gate_blocks_both_arm_and_gripper():
++    node = make_move_j_node(gate_open=False)
++    msg = JointState(name=node.arm_joint_names + ['gripper'],
++                     position=[.1, .2, -.3, .4, .5, .6, .037],
++                     effort=[0.] * 6 + [1.25])
++    driver.AgxArmRosNode._move_j_callback(node, msg)
++    node.agx_arm.move_j.assert_not_called()
++    node.agx_arm.move_js.assert_not_called()
++    node.gripper.move.assert_not_called()
++
++
++def test_late_motor_feedback_allows_control_despite_false_startup_cache(monkeypatch):
++    monkeypatch.setattr(driver.time, 'time', lambda: 10.)
++    node = make_move_j_node()
++    node.enable_flag = False  # Startup ran before the low-speed CAN frames arrived.
++    samples = attach_enable_feedback(node, 9.9)
++    samples.clear()
++    assert node._check_can_control() is False
++    samples.update({index: make_driver_state(9.9) for index in range(1, 7)})
++    pose = [.1, .2, -.3, .4, .5, .6]
++    msg = JointState(name=node.arm_joint_names + ['gripper'],
++                     position=pose + [.037], effort=[0.] * 6 + [1.])
++    driver.AgxArmRosNode._move_j_callback(node, msg)
++    node.agx_arm.move_j.assert_called_once_with(pose)
++    node.gripper.move.assert_called_once_with(width=.037, force=1.)
++    node.agx_arm.enable.assert_not_called()
++    node.agx_arm.disable.assert_not_called()
++    node.agx_arm.get_joint_enable_status.assert_not_called()
++
++
++@pytest.mark.parametrize('index', range(1, 7))
++@pytest.mark.parametrize('problem', ['disabled', 'missing', 'stale'])
++def test_cached_enabled_flag_cannot_override_any_unverified_motor(monkeypatch, index, problem):
++    monkeypatch.setattr(driver.time, 'time', lambda: 10.)
++    node = make_move_j_node()
++    samples = attach_enable_feedback(node, 9.9)
++    if problem == 'disabled':
++        samples[index].msg.foc_status.driver_enable_status = False
++    elif problem == 'missing':
++        samples.pop(index)
++    else:
++        samples[index].timestamp = 8.
++    msg = JointState(name=node.arm_joint_names + ['gripper'],
++                     position=[.1, .2, -.3, .4, .5, .6, .037])
++    driver.AgxArmRosNode._move_j_callback(node, msg)
++    node.agx_arm.move_j.assert_not_called()
++    node.gripper.move.assert_not_called()
++    node.agx_arm.enable.assert_not_called()
++
++
++@pytest.mark.parametrize('stamp', [0., 10.1, float('nan'), float('inf')])
++def test_motor_enable_requires_valid_source_timestamp(monkeypatch, stamp):
++    monkeypatch.setattr(driver.time, 'time', lambda: 10.)
++    node = make_move_j_node()
++    attach_enable_feedback(node, stamp)
++    assert node._check_can_control() is False
++
++
++@pytest.mark.parametrize('enabled', [True, False, None])
++def test_hold_uses_live_enable_feedback_even_after_gate_closes(monkeypatch, enabled):
++    monkeypatch.setattr(driver.time, 'time', lambda: 10.)
++    node = make_move_j_node(gate_open=False)
++    node.enable_flag = not bool(enabled)  # Deliberately opposite to actual feedback.
++    samples = attach_enable_feedback(node, 9.9)
++    samples[6].msg.foc_status.driver_enable_status = enabled
++    node.is_switch_seamlessly = True
++    pose = [.1, .2, -.3, .4, .5, .6]
++    node._joint_feedback.return_value = SimpleNamespace(timestamp=9.9, msg=pose)
++    node.agx_arm.get_arm_status.return_value = SimpleNamespace(
++        timestamp=9.9, msg=SimpleNamespace(ctrl_mode=1))
++    driver.AgxArmRosNode._emergency_stop_callback(node, None, object())
++    if enabled is True:
++        node.agx_arm.move_j.assert_called_once_with(pose)
++    else:
++        node.agx_arm.move_j.assert_not_called()
++    node.agx_arm.enable.assert_not_called()
++
++
++def test_enable_sample_arriving_during_read_is_not_mistaken_for_future_feedback(monkeypatch):
++    clock = [10.]
++    monkeypatch.setattr(driver.time, 'time', lambda: clock[0])
++    node = make_move_j_node()
++    def receive(index):
++        clock[0] += .000001
++        return make_driver_state(clock[0])
++    node.agx_arm.get_driver_states.side_effect = receive
++    assert node._check_can_control() is True
++
++
++def gravity_adapter(monkeypatch):
++    monkeypatch.setattr(driver.time, 'time', lambda: 10.)
++    node = Mock()
++    node.arm_type, node.firmware_profile = 'piper_x', 'v189'
++    node.auto_enable, node.fast_mode, node.effector_type = False, False, 'agx_gripper'
++    node._joint_feedback.return_value = SimpleNamespace(timestamp=9.99, msg=[.1, .6, -.8, .2, .4, .1])
++    node.agx_arm.get_arm_status.return_value = SimpleNamespace(timestamp=9.99,
++        msg=SimpleNamespace(mode_feedback=1, ctrl_mode=1, teach_status=0, arm_status=0, err_code=0))
++    node.agx_arm.get_driver_states.return_value = make_driver_state(9.99)
++    node.agx_arm.get_motor_states.return_value = SimpleNamespace(timestamp=9.99, msg=SimpleNamespace(velocity=.01))
++    node.gripper.get_status.return_value = SimpleNamespace(timestamp=9.99, mode='width', width=.05,
++        driver_enable_status=True, voltage_too_low=False, motor_overheating=False, driver_overcurrent=False,
++        driver_overheating=False, sensor_status=False, driver_error_status=False)
++    node._all_joints_enabled.return_value = True
++    return node
++
++
++def test_gravity_adapter_uses_measured_six_axes_and_current_gripper(monkeypatch):
++    node = gravity_adapter(monkeypatch)
++    sample = driver.AgxArmRosNode._gravity_read(node)
++    assert sample == dict(q=[.1, .6, -.8, .2, .4, .1], velocity=[.01]*6, width=.05, mode=1, stamp=9.99,
++                          gripper_enabled=True, gripper_stamp=9.99)
++    assert [call.args[0] for call in node.agx_arm.get_motor_states.call_args_list] == list(range(1, 7))
++    driver.AgxArmRosNode._gravity_hold(node)
++    node.agx_arm.move_j.assert_called_once_with(sample['q'])
++    node.agx_arm.move_js.assert_not_called()
++
++
++@pytest.mark.parametrize('problem', ['firmware', 'config', 'source', 'teach', 'arm_fault', 'pose_stale',
++    'mode_stale', 'velocity_stale', 'motor_stale', 'motor_missing', 'disabled', 'motor_fault',
++    'gripper_stale', 'gripper_mode', 'gripper_disabled', 'gripper_fault'])
++def test_gravity_adapter_rejects_invalid_hardware_feedback(monkeypatch, problem):
++    node = gravity_adapter(monkeypatch)
++    arm = node.agx_arm.get_arm_status.return_value
++    motor = node.agx_arm.get_driver_states.return_value
++    grip = node.gripper.get_status.return_value
++    if problem == 'firmware': node.firmware_profile = 'v183'
++    elif problem == 'config': node.auto_enable = True
++    elif problem == 'source': arm.msg.ctrl_mode = 2
++    elif problem == 'teach': arm.msg.teach_status = 1
++    elif problem == 'arm_fault': arm.msg.err_code = 1
++    elif problem == 'pose_stale': node._joint_feedback.return_value.timestamp = 9.8
++    elif problem == 'mode_stale': arm.timestamp = 9.8
++    elif problem == 'velocity_stale': node.agx_arm.get_motor_states.return_value.timestamp = 9.8
++    elif problem == 'motor_stale': motor.timestamp = 9.
++    elif problem == 'motor_missing': node.agx_arm.get_driver_states.return_value = None
++    elif problem == 'disabled': motor.msg.foc_status.driver_enable_status = False
++    elif problem == 'motor_fault': motor.msg.foc_status.driver_overcurrent = True
++    elif problem == 'gripper_stale': grip.timestamp = 9.
++    elif problem == 'gripper_mode': grip.mode = 'angle'
++    elif problem == 'gripper_disabled': grip.driver_enable_status = False
++    elif problem == 'gripper_fault': grip.sensor_status = True
++    with pytest.raises(ValueError):
++        driver.AgxArmRosNode._gravity_read(node)
++    node.agx_arm.move_mit.assert_not_called()
++
++
++def test_gravity_write_preserves_sdk_units_signs_and_all_six_axes():
++    node = Mock()
++    q, kd, torque = [.1, .6, -.8, -.2, .4, -.1], [.8]*6, [-1., 2., -3., 1., -1., .5]
++    driver.AgxArmRosNode._gravity_write(node, q, 2., kd, torque)
++    assert [call.args for call in node.agx_arm.move_mit.call_args_list] == [
++        (i+1, q[i], 0., 2., kd[i], torque[i]) for i in range(6)]
++    assert node.is_mit_mode is True
++
++
++def test_gravity_hold_maps_small_zero_residual_to_valid_target(monkeypatch):
++    node = gravity_adapter(monkeypatch)
++    measured = node._joint_feedback.return_value.msg
++    measured[2] = driver.math.radians(.9)
++    driver.AgxArmRosNode._gravity_hold(node)
++    target = node.agx_arm.move_j.call_args.args[0]
++    assert target == [*measured[:2], 0., *measured[3:]]
++    assert measured[2] > 0
++
++
++@pytest.mark.parametrize('problem', ['stale', 'out_of_range', 'nan'])
++def test_gravity_hold_never_sends_stale_or_clipped_target(monkeypatch, problem):
++    node = gravity_adapter(monkeypatch)
++    pose = node._joint_feedback.return_value
++    if problem == 'stale': pose.timestamp = 9.8
++    elif problem == 'out_of_range': pose.msg[2] = driver.math.radians(1.01)
++    else: pose.msg[3] = float('nan')
++    with pytest.raises(ValueError):
++        driver.AgxArmRosNode._gravity_hold(node)
++    node.agx_arm.move_j.assert_not_called()
++
++
++def test_gravity_blocks_other_command_paths_and_gate_open(monkeypatch):
++    node = gravity_adapter(monkeypatch)
++    node._gravity.owns_arm = True
++    assert driver.AgxArmRosNode._check_can_control(node) is False
++    response = driver.AgxArmRosNode._enable_callback(node, SimpleNamespace(data=False), SimpleNamespace())
++    assert response.success is False
++    node._enable_arm.assert_not_called()
++    driver.AgxArmRosNode._move_home_callback(node, None, None)
++    node.agx_arm.move_j.assert_not_called()
++    response = driver.AgxArmRosNode._control_gate_callback(node, SimpleNamespace(data=True), SimpleNamespace())
++    assert response.success is False
++
++
++def test_gate_close_revokes_pending_gravity_before_delayed_start(monkeypatch):
++    from agx_arm_ctrl.gravity import GravitySession, Payload
++    node = gravity_adapter(monkeypatch)
++    session = GravitySession(None, node._gravity_read, node._gravity_write, node._gravity_hold)
++    node._gravity = session
++    session.heartbeat('delayed', 10., 10., 10.)
++    driver.AgxArmRosNode._control_gate_callback(node, SimpleNamespace(data=False), SimpleNamespace())
++    session.heartbeat('delayed', 10.01, 10.01, 10.01)
++    with pytest.raises(ValueError, match='心跳'):
++        session.start('delayed', Payload(.11, (0, 0, .06)), 10.01)
++    node.agx_arm.move_mit.assert_not_called()
+diff --git a/src/agx_arm_msgs/CMakeLists.txt b/src/agx_arm_msgs/CMakeLists.txt
+index 7826bdd..32ea6ab 100644
+--- a/src/agx_arm_msgs/CMakeLists.txt
++++ b/src/agx_arm_msgs/CMakeLists.txt
+@@ -17,6 +17,7 @@ rosidl_generate_interfaces(${PROJECT_NAME}
+   "msg/HandCmd.msg"
+   "msg/HandPositionTimeCmd.msg"
+   "msg/MoveMITMsg.msg"
++  "srv/SetGravity.srv"
+   DEPENDENCIES std_msgs geometry_msgs
+ )
+ 
+@@ -32,4 +33,4 @@ if(BUILD_TESTING)
+   ament_lint_auto_find_test_dependencies()
+ endif()
+ 
+-ament_package()
+\ No newline at end of file
++ament_package()
+diff --git a/src/agx_arm_msgs/srv/SetGravity.srv b/src/agx_arm_msgs/srv/SetGravity.srv
+new file mode 100644
+index 0000000..619839c
+--- /dev/null
++++ b/src/agx_arm_msgs/srv/SetGravity.srv
+@@ -0,0 +1,11 @@
++# A new session requires a recent matching heartbeat and verified payload data.
++bool enable
++string session_id
++float64 payload_mass
++float64[3] payload_com
++float64[6] damping_scale [1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
++bool manual_gripper
++bool setup_confirmed
++---
++bool success
++string message
