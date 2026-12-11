@@ -4,25 +4,25 @@
 
 ![PiPER Linux Console 单臂界面](docs/control_panel_demo.png)
 
+![PiPER Linux Console 末端位姿 IK 解算与控制](docs/control_panel_ik_demo.png)
+
 ![PiPER Linux Console 双臂集成界面](docs/control_panel_dual_demo.png)
 
 ---
 
 ## 主要特性
 
-- **全系列型号自适应**：自动识别 ROS 2 驱动的 `arm_type`，动态切换对应型号的官方关节软限位、界面滑块刻度、输入校验与重力动力学模型。
+- **全系列型号自适应**：自动识别 ROS 2 驱动的 `arm_type`，动态切换对应型号的官方关节软限位、URDF 正/逆运动学链、界面滑块刻度、输入校验与重力动力学模型。
 - **单臂 & 双臂独立 GUI（共享核心逻辑）**：
   - **单臂 GUI**（`console/piperx_control_panel.py` + `scripts/run_panel.sh`）：纯粹的单臂控制台界面与启动脚本。
-  - **双臂 GUI**（`console/piper_dual_panel.py` + `scripts/run_dual_panel.sh`）：独立的双臂控制台程序，顶栏实时展示左臂（`/left_arm`）与右臂（`/right_arm`）状态与使能数，支持全局 **`Esc` 双臂急停保持** 与 **双臂同时回零**，两侧各自独立保存末端负载配置（`.piper_payload_left_arm.json` / `.piper_payload_right_arm.json`），甚至支持左右臂混用不同型号（如左臂 `piper_x` + 右臂 `piper`）。
-  - 两者复用同一套底层状态机、ROS 2 传输层与按 `(can_port, namespace)` 隔离的驱动防冲突锁。
-- **独立 50 Hz 安全状态机**：所有运动指令与看门狗均由独立工作线程执行（而非 GUI 回调），内置通信心跳超时、位置跟随偏差保护、软件限位截断、防重复启动文件锁（`flock` + `/proc` 扫描）与单通道控制门控（`control_enable`）。
+  - **双臂 GUI**（`console/piper_dual_panel.py` + `scripts/run_dual_panel.sh`）：独立的双臂控制台程序，顶栏实时展示左臂（`/left_arm`）与右臂（`/right_arm`）状态与使能数，支持全局 **`Esc` 双臂急停保持** 与 **双臂同时回零**，两侧各自独立具备完整的关节控制、实时末端位姿、位姿 IK 解算与负载配置（`.piper_payload_left_arm.json` / `.piper_payload_right_arm.json`），甚至支持左右臂混用不同型号（如左臂 `piper_x` + 右臂 `piper`）。
+  - 两者复用同一套底层状态机、运动学求解器、ROS 2 传输层与按 `(can_port, namespace)` 隔离的驱动防冲突锁。
+- **独立 50 Hz 安全状态机与统一速度控制**：所有运动指令与看门狗均由独立工作线程执行（而非 GUI 回调），内置通信心跳超时、位置跟随偏差保护、软件限位截断、防重复启动文件锁（`flock` + `/proc` 扫描）与单通道控制门控（`control_enable`）；`piper-start` 自动回零与 `piper-gui` 滑块/微调/IK 前往共享同一套默认速度配置（关节 `15.0 °/s`，范围 `0.2–25.0 °/s`；夹爪 `20.0 mm/s`，范围 `0.2–40.0 mm/s`）。
 - **日常操作一站覆盖**：
-  - 六轴关节与夹爪按住拖动、数值输入「按住前往」、微调步进（Jog）。
-  - 一键缓慢回零与 `start_driver.sh` 启动自动安全归零（支持 `--no-home` 跳过）。
-  - 模式管理：CAN 控制 / Standby 待机切换、安全退出拖动示教记录。
-  - **重力补偿手拖**：基于官方 URDF 静力学模型计算各轴重力矩，支持自定义末端负载（相机/支架）质量与法兰质心偏移、六轴独立阻尼调节及空爪释放。
-  - 夹爪维护：独立释放夹爪与人工确认机械零位标定。
-  - 实时诊断面板：逐轴电压、电机/驱动温度、使能状态、故障码与 ROS 2 图拓扑检查。
+  - **01 关节控制**：顶部单行「控制设置」横条调节速度与微调步进；六轴关节与夹爪按住拖动、数值输入「按住前往」、微调步进（Jog）；右侧同屏展示「零位」与实时 **「末端位姿（Flange Pose）」** 卡片（同步显示基座系 `X/Y/Z` 米与毫米、`RX/RY/RZ` 弧度与角度，支持一键 **「复制位姿与关节」** 到剪贴板）。
+  - **02 位姿 IK**：内置全系列纯 NumPy 6 轴阻尼最小二乘（DLS）逆运动学求解器（`console/piperx_ik.py`），支持一键「填入当前位姿」、点击「IK 解算」预览六轴目标角度/变化量 Δ 与位置/姿态残差（不直接动臂），确认无误后通过 **「按住前往目标位姿」** 六轴平滑同步插补前往，松手立即停止并保持使能。
+  - **开机自动安全回零**：`start_driver.sh` 默认在驱动就绪后以统一速度自动安全归零（支持 `--no-home` 跳过），兼容断电停靠在机械限位垫上导致的 J2 / J3 / 夹爪微过零偏移。
+  - **03 设备诊断 / 04 模式管理 / 05 操作记录**：逐轴电压、电机/驱动温度、使能状态、故障码与 ROS 2 图拓扑检查；CAN 控制 / Standby 待机切换与安全退出拖动示教；**重力补偿手拖**（支持自定义末端负载质量与法兰质心偏移、六轴阻尼及空爪释放）与夹爪维护。
 - **零硬件离线演示**：`--demo` 模式无需 ROS 2 与 CAN 适配器即可直接体验完整界面与交互流程。
 
 ---
@@ -134,11 +134,12 @@ alias piper-gui='bash "$PIPER_CONSOLE_DIR/scripts/run_panel.sh"'
 piper-linux-console/
 ├── console/
 │   ├── piper_models.py            # 共享：PiPER 全系列型号注册表与官方关节限位
-│   ├── piperx_controller.py       # 共享：独立 50 Hz 控制状态机、限位与安全看门狗
+│   ├── piperx_ik.py               # 共享：PiPER 全系列 6 轴正/逆运动学求解器（FK/IK）
+│   ├── piperx_controller.py       # 共享：独立 50 Hz 控制状态机、限位、六轴同步插补与安全看门狗
 │   ├── piperx_transport.py        # 共享：ROS 2 通信、pyAgxArm 模式/夹爪子进程与 DemoTransport
 │   ├── piperx_startup.py          # 共享：按 (can_port, namespace) 隔离的驱动锁与防冲突检查
 │   ├── piperx_auto_home.py        # 共享：驱动启动后自动安全归零模块
-│   ├── piperx_control_panel.py    # 单臂 GUI 主程序（PyQt5 单臂控制台）
+│   ├── piperx_control_panel.py    # 单臂 GUI 主程序（PyQt5 单臂控制台，含实时位姿与位姿 IK）
 │   └── piper_dual_panel.py        # 双臂 GUI 主程序（PyQt5 双臂控制台）
 ├── scripts/
 │   ├── setup_can.sh               # 通用 SocketCAN 接口配置脚本
@@ -150,7 +151,8 @@ piper-linux-console/
 ├── patches/
 │   └── agx_arm_ros_piper_console.patch  # 基于 agx_arm_ros@5051114 的增强补丁
 ├── docs/
-│   ├── control_panel_demo.png     # 单臂界面预览截图
+│   ├── control_panel_demo.png      # 单臂界面预览截图
+│   ├── control_panel_ik_demo.png   # 末端位姿 IK 解算与控制界面截图
 │   └── control_panel_dual_demo.png # 双臂集成界面预览截图
 ├── tests/                         # 离线单元测试与 Qt GUI 冒烟测试
 └── licenses/                      # 第三方开源许可说明
