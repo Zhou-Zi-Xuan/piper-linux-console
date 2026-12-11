@@ -167,7 +167,7 @@ def test_ended_external_teaching_releases_gravity_exit_for_can_switch(gravity_ri
     start(gravity_rig)
     backend, control = gravity_rig[1:]
     backend.calls.clear()
-    backend.s['positions']['joint3'] = 1.
+    backend.s['positions']['joint3'] = 6.0
     backend.s['arm'].update(ctrl_mode='2', mode_feedback='6', teach_status='2')
     backend.s['gravity'].update(state='FAULT', lease_id='', hold_confirmed=False)
     step(gravity_rig, 4)

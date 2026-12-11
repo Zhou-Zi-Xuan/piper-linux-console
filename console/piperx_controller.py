@@ -17,6 +17,12 @@ from piper_models import (
 )
 PERIOD = 0.02
 ARM_FEEDBACK_TOLERANCE_DEG = .2
+JOINT_ZERO_STOP_REST_TOLERANCE_DEG = 5.0
+GRIPPER_LOWER_REST_TOLERANCE_MM = 5.0
+DEFAULT_JOINT_RATE_DEG_S = 15.0
+DEFAULT_GRIPPER_RATE_MM_S = 20.0
+MAX_JOINT_RATE_DEG_S = 25.0
+MAX_GRIPPER_RATE_MM_S = 40.0
 GUI_TIMEOUT = 0.35
 POSITION_TIMEOUT = 0.5
 STATUS_TIMEOUT = 1.0
@@ -133,8 +139,18 @@ def _position_error(positions, joint, *, check_range=True, gravity=False, limits
         return f'{joint} 位置缺失或无效'
     lo, hi = (limits or LIMITS)[joint]
     tolerance = .1 if joint == 'gripper' else ARM_FEEDBACK_TOLERANCE_DEG
-    minimum = lo - (1. if gravity and joint == 'joint2' else tolerance)
-    maximum = hi + (1. if gravity and joint == 'joint3' else tolerance)
+    if joint == 'joint2':
+        minimum = lo - (1. if gravity else JOINT_ZERO_STOP_REST_TOLERANCE_DEG)
+    elif joint == 'gripper':
+        minimum = lo - GRIPPER_LOWER_REST_TOLERANCE_MM
+    else:
+        minimum = lo - tolerance
+    if joint == 'joint3':
+        maximum = hi + (1. if gravity else JOINT_ZERO_STOP_REST_TOLERANCE_DEG)
+    elif joint == 'gripper':
+        maximum = hi + .5
+    else:
+        maximum = hi + tolerance
     if check_range and not minimum <= value <= maximum:
         if gravity:
             return f'J{joint[-1]} 实测 {value:+.3f}° 超出补偿反馈范围 [{minimum:g}°, {maximum:g}°]'
@@ -150,10 +166,17 @@ def _arm_targets_from_feedback(positions, limits=None):
     return {j: max(bounds[j][0], min(bounds[j][1], positions[j])) for j in ARM_JOINTS}
 
 
+def _gripper_target_from_feedback(positions, limits=None):
+    """Clamp slight negative closed-stop gripper feedback to valid SDK width [0, 100] mm."""
+    lo, hi = (limits or LIMITS)['gripper']
+    return max(lo, min(hi, positions['gripper']))
+
+
 def readiness_error(s, now, *, require_enabled=True, require_can=True,
                     gripper=False, allow_disabled_gripper=False,
                     _mode_switch=False, _teaching_exit=False,
-                    _transition_kind=None, _gravity=False, _gravity_entry=False):
+                    _transition_kind=None, _gravity=False, _gravity_entry=False,
+                    position_timeout=POSITION_TIMEOUT, status_timeout=STATUS_TIMEOUT):
     """Fail closed on unavailable, stale or ambiguous state; units are deg/mm."""
     mode_action = _mode_switch or _teaching_exit or _transition_kind is not None
     # Conflicting drivers can return inconsistent parameter replies. Surface
@@ -161,7 +184,7 @@ def readiness_error(s, now, *, require_enabled=True, require_can=True,
     issue = _connection_error(s, now) or _configuration_error(s, now, mode_action=mode_action)
     if issue:
         return issue
-    if not _fresh(s, 'positions_time', now, POSITION_TIMEOUT):
+    if not _fresh(s, 'positions_time', now, position_timeout):
         return '关节位置反馈超时'
     positions = s.get('positions', {})
     limits = _arm_limits(s)
@@ -172,7 +195,7 @@ def readiness_error(s, now, *, require_enabled=True, require_can=True,
                                 gravity=_gravity or _gravity_entry, limits=limits)
         if issue:
             return issue
-    if not _fresh(s, 'arm_time', now, STATUS_TIMEOUT):
+    if not _fresh(s, 'arm_time', now, status_timeout):
         return '机械臂模式反馈超时'
     arm = s.get('arm', {})
     mode = _integer(arm.get('ctrl_mode'))
@@ -219,7 +242,7 @@ def readiness_error(s, now, *, require_enabled=True, require_can=True,
         return '检测到 MIT 力矩模式，请先按官方流程返回位置控制'
     if motion_mode not in (0, 1, 2, 3, 5) and not teaching_mit and not gravity_mit:
         return '运动模式反馈未知，禁止控制'
-    if not _fresh(s, 'motors_time', now, STATUS_TIMEOUT):
+    if not _fresh(s, 'motors_time', now, status_timeout):
         return str(s.get('readiness_error') or '六轴电机状态反馈超时')
     motors = s.get('motors', {})
     if any(j not in motors for j in ARM_JOINTS):
@@ -233,10 +256,11 @@ def readiness_error(s, now, *, require_enabled=True, require_can=True,
     if require_enabled and not all(motors[j] is True for j in ARM_JOINTS):
         return '六轴电机未全部使能'
     if gripper:
-        if not _fresh(s, 'gripper_time', now, STATUS_TIMEOUT):
+        if not _fresh(s, 'gripper_time', now, status_timeout):
             return '夹爪反馈超时'
         value = positions.get('gripper')
-        if not isinstance(value, (int, float)) or not math.isfinite(value) or not 0 <= value <= 100:
+        if (not isinstance(value, (int, float)) or not math.isfinite(value)
+                or not -GRIPPER_LOWER_REST_TOLERANCE_MM <= value <= 100.5):
             return '夹爪开口反馈无效'
         values = s.get('gripper_values', {})
         issue = diagnostic_issue(values, '夹爪')
@@ -260,10 +284,13 @@ def configured_gripper(s):
     return s.get('config', {}).get('effector_type') == 'agx_gripper'
 
 
-def manual_start_error(s, now):
+def manual_start_error(s, now, *, enable_in_flight=False):
     """One explicit start may enable healthy devices at their measured pose."""
+    timeout_kwargs = (dict(position_timeout=SERVICE_TIMEOUT, status_timeout=SERVICE_TIMEOUT)
+                      if enable_in_flight else {})
     issue = readiness_error(s, now, require_enabled=False,
-                            gripper=configured_gripper(s), allow_disabled_gripper=True)
+                            gripper=configured_gripper(s), allow_disabled_gripper=True,
+                            **timeout_kwargs)
     if issue:
         return issue
     if any(type(s.get('motors', {}).get(j)) is not bool for j in ARM_JOINTS):
@@ -462,9 +489,12 @@ class Controller:
         self._return_settled_samples = 0
         self._return_settled_stamp = None
         self._return_settled_since = 0.
+        self._move_targets = {}
+        self._move_velocities = {}
+        self._move_settled_samples = 0
         self._last_activity = clock()
-        self._rate_joint = 5.
-        self._rate_gripper = 10.
+        self._rate_joint = DEFAULT_JOINT_RATE_DEG_S
+        self._rate_gripper = DEFAULT_GRIPPER_RATE_MM_S
         self._gate_closed = False  # Unknown until acknowledged; startup is passive.
         self._ever_opened = False
         self._pending = {}
@@ -510,6 +540,7 @@ class Controller:
     def lock(self, reason='结束手动控制'): self._enqueue('lock', reason)
     def hold(self): self._enqueue('hold')
     def return_zero(self): self._enqueue('return_zero')
+    def move_joints(self, targets): self._enqueue('move_joints', dict(targets))
     def start_gravity(self, config): self._enqueue('gravity', copy.deepcopy(config))
     def enable(self, value): self._enqueue('enable', bool(value))
     def mode(self, value): self._enqueue('mode', value)
@@ -653,11 +684,11 @@ class Controller:
         if readiness_error(s, now, gripper=(joint == 'gripper')):
             return False
         if joint == 'gripper':
-            values = {'gripper': s['positions']['gripper']}
+            values = {'gripper': _gripper_target_from_feedback(s['positions'], limits=self._limits())}
         else:
             values = _arm_targets_from_feedback(s['positions'], limits=self._limits())
             if joint == 'all' and configured_gripper(s) and not readiness_error(s, now, gripper=True):
-                values['gripper'] = s['positions']['gripper']
+                values['gripper'] = _gripper_target_from_feedback(s['positions'], limits=self._limits())
         self.backend.publish(values)
         self._command = values.copy()
         self._targets.update(values)
@@ -670,13 +701,17 @@ class Controller:
             self._gravity_exit_after = now
         self._gravity_token, self._gravity_phase = None, None
         was_returning = self._state == 'RETURNING'
-        was_controlling = (self._state in ('READY', 'DRAGGING', 'RETURNING')
+        was_moving = self._state == 'MOVING'
+        was_controlling = (self._state in ('READY', 'DRAGGING', 'RETURNING', 'MOVING')
                            or self._active is not None or explicit_hold or was_gravity)
-        joint = 'all' if was_returning else self._active
+        joint = 'all' if (was_returning or was_moving) else self._active
         if was_returning:
             self._return_status = '回零已停止'
         self._return_joints = ()
         self._return_velocities = {}
+        self._move_targets = {}
+        self._move_velocities = {}
+        self._move_settled_samples = 0
         subprocess_actions = ('mode', 'end_teaching', 'release_gripper', 'calibrate_gripper')
         mode_pending = ((self._operation and self._operation[0] in subprocess_actions)
                         or any(p['kind'] in subprocess_actions for p in self._pending.values()))
@@ -726,7 +761,7 @@ class Controller:
         if error:
             raise ValueError(error)
         positions = self._last_backend['positions']
-        self._command = ({'gripper': positions['gripper']} if joint == 'gripper'
+        self._command = ({'gripper': _gripper_target_from_feedback(positions, limits=self._limits())} if joint == 'gripper'
                          else _arm_targets_from_feedback(positions, limits=self._limits()))
         self._targets.update(self._command)
         self._active = joint
@@ -769,14 +804,14 @@ class Controller:
         positions = self._last_backend['positions']
         command = _arm_targets_from_feedback(positions, limits=self._limits())
         if 'gripper' in joints:
-            command['gripper'] = self._validate_target('gripper', positions['gripper'])
+            command['gripper'] = self._validate_target('gripper', _gripper_target_from_feedback(positions, limits=self._limits()))
         self._return_joints = joints
         self._return_velocities = dict.fromkeys(joints, 0.)
-        self._return_rates = {j: min(self._rate_gripper, 5.) if j == 'gripper'
-                              else min(self._rate_joint, 3.) for j in joints}
-        self._return_duration = max(abs(command[j]) / self._return_rates[j] for j in joints)
+        self._return_rates = {j: self._rate_gripper if j == 'gripper'
+                              else self._rate_joint for j in joints}
+        self._return_duration = max(abs(positions[j]) / self._return_rates[j] for j in joints)
         self._return_deadline = now + self._return_duration + 30.
-        self._return_best = {j: abs(command[j]) for j in joints}
+        self._return_best = {j: abs(positions[j]) for j in joints}
         self._return_initial = self._return_best.copy()
         self._return_progress_times = dict.fromkeys(joints, now)
         self._return_settled_samples = 0
@@ -790,7 +825,8 @@ class Controller:
         self._motion_kind = 'return_zero'
         self._motion_start = self._last_activity = now
         self._state = 'RETURNING'
-        if all(abs(value) < 1e-8 for value in command.values()):
+        if (all(abs(value) < 1e-8 for value in command.values())
+                and all(abs(positions[j]) <= (.5 if j == 'gripper' else .2) for j in joints)):
             self._return_joints = ()
             self._return_progress = 1.
             self._return_status = '回零完成'
@@ -800,7 +836,38 @@ class Controller:
             return
         self._note('正在缓慢回零：六轴回到 0°' + ('、夹爪闭合' if 'gripper' in joints else '') + '；可随时停止')
 
+    def _begin_move_joints(self, targets, now):
+        if self._state != 'READY':
+            raise ValueError('请先开始手动控制，等待控制入口就绪')
+        error = readiness_error(self._last_backend, now)
+        if error:
+            raise ValueError(error)
+        validated = {j: self._validate_target(j, targets[j]) for j in ARM_JOINTS}
+        positions = self._last_backend['positions']
+        self._command = _arm_targets_from_feedback(positions, limits=self._limits())
+        self._targets.update(validated)
+        self._move_targets = validated
+        self._move_velocities = dict.fromkeys(ARM_JOINTS, 0.)
+        self._move_settled_samples = 0
+        self._active = None
+        self._motion_kind = 'move_joints'
+        self._motion_start = self._last_activity = now
+        self._state = 'MOVING'
+        self._note('正在按 IK 解算结果平稳前往目标位姿；松手即停')
+
     def _end_motion(self, now):
+        if self._state == 'MOVING':
+            if not self._publish_hold(now, 'all'):
+                self._halt('无法确认保持位置', now, fault=True)
+                return
+            self._move_targets = {}
+            self._move_velocities = {}
+            self._move_settled_samples = 0
+            self._motion_kind = None
+            self._state = 'READY'
+            self._last_activity = now
+            self._note('已松手停止前往目标位姿；保持当前实测位置')
+            return
         if self._active is None:
             return
         joint = self._active
@@ -826,6 +893,9 @@ class Controller:
         if name == 'return_zero':
             self._begin_return_zero(now)
             return
+        if name == 'move_joints':
+            self._begin_move_joints(args[0], now)
+            return
         if name == 'gravity':
             if not self._can_close() or self._commands.qsize() > 20:
                 raise ValueError('请先结束位置控制并等待当前操作完成')
@@ -850,8 +920,9 @@ class Controller:
             return
         if name == 'rates':
             joint, gripper = map(float, args)
-            if not (math.isfinite(joint) and math.isfinite(gripper) and .2 <= joint <= 10 and .2 <= gripper <= 20):
-                raise ValueError('关节速率需为 0.2–10 °/s，夹爪速率需为 0.2–20 mm/s')
+            if not (math.isfinite(joint) and math.isfinite(gripper)
+                    and .2 <= joint <= MAX_JOINT_RATE_DEG_S and .2 <= gripper <= MAX_GRIPPER_RATE_MM_S):
+                raise ValueError(f'关节速率需为 0.2–{MAX_JOINT_RATE_DEG_S:g} °/s，夹爪速率需为 0.2–{MAX_GRIPPER_RATE_MM_S:g} mm/s')
             self._rate_joint, self._rate_gripper = joint, gripper
             return
         if name == 'target':
@@ -1022,7 +1093,7 @@ class Controller:
                 self._halt('开启时状态改变：' + error, now, fault=True)
                 return
             if configured_gripper(self._last_backend) and self._last_backend['gripper_enabled'] is False:
-                self.backend.publish({'gripper': self._last_backend['positions']['gripper']})
+                self.backend.publish({'gripper': _gripper_target_from_feedback(self._last_backend['positions'], limits=self._limits())})
                 self._feedback_wait = dict(kind='start_gripper', value=True, after=now, deadline=now + 3.)
                 self._note('按当前开口激活夹爪，等待新的反馈…')
             else:
@@ -1035,7 +1106,7 @@ class Controller:
             if error:
                 self._halt('夹爪激活条件改变：' + error, now, fault=True)
                 return
-            self.backend.publish({'gripper': self._last_backend['positions']['gripper']})
+            self.backend.publish({'gripper': _gripper_target_from_feedback(self._last_backend['positions'], limits=self._limits())})
             self._feedback_wait = dict(kind='gripper', value=True, after=now, deadline=now + 3.)
         elif kind == 'stop':
             self.logs.put('停止服务已返回；此应答不等于确认机械臂已停止')
@@ -1184,8 +1255,8 @@ class Controller:
         # Do not reverse into a joint limit when the user's target reverses.
         lo, hi = (limits or LIMITS)[joint]
         bounded = max(lo, min(hi, previous + step))
-        lower = max(lo, actual - lead)
-        upper = min(hi, actual + lead)
+        lower = min(hi, max(lo, actual - lead))
+        upper = max(lo, min(hi, actual + lead))
         if previous < lower - 1e-6 or previous > upper + 1e-6:
             raise ValueError('指令与反馈偏差过大')
         bounded = max(lower, min(upper, bounded))
@@ -1209,11 +1280,39 @@ class Controller:
         if self._motion_kind == 'jog' and abs(target - bounded) < .005 and abs(actual - target) < (.15 if joint == 'gripper' else .08):
             self._end_motion(now)
 
+    def _follow_move_joints(self, now, dt):
+        positions = self._last_backend['positions']
+        limits = self._limits()
+        command, velocities = {}, {}
+        for joint in ARM_JOINTS:
+            command[joint], velocities[joint] = self._bounded_step(
+                joint, positions[joint], self._move_targets[joint],
+                self._command[joint], self._move_velocities[joint], self._rate_joint, dt, limits=limits)
+        settled = (all(abs(command[j] - self._move_targets[j]) < .005 for j in ARM_JOINTS)
+                   and all(abs(positions[j] - self._move_targets[j]) <= .2 for j in ARM_JOINTS))
+        self._move_settled_samples = self._move_settled_samples + 1 if settled else 0
+        if settled and self._move_settled_samples >= 3:
+            if not self._publish_hold(now, 'all'):
+                self._halt('到达目标位姿时无法确认保持位置', now, fault=True)
+                return
+            self._move_targets = {}
+            self._move_velocities = {}
+            self._move_settled_samples = 0
+            self._motion_kind = None
+            self._state = 'READY'
+            self._last_activity = now
+            self._note('已到达目标位姿，保持使能')
+            return
+        self.backend.publish(command)
+        self._command = command
+        self._move_velocities = velocities
+        self._last_activity = now
+
     def _follow_return_zero(self, now, dt):
         positions = self._last_backend['positions']
         joints = self._return_joints
-        rates = {j: min(self._rate_gripper, 5.) if j == 'gripper'
-                 else min(self._rate_joint, 3.) for j in joints}
+        rates = {j: self._rate_gripper if j == 'gripper'
+                 else self._rate_joint for j in joints}
         if rates != self._return_rates:
             # A lower rate during a trajectory must also be honored. Extend
             # its deadline once for that change, never on each control tick.
@@ -1303,14 +1402,20 @@ class Controller:
                         self._halt('输入无效：' + str(exc), now, fault=True)
             # Cancel before handling a delayed close result that could otherwise
             # continue an enable/mode operation after the GUI has stopped responding.
-            if self._state in ('READY', 'DRAGGING', 'RETURNING', 'OPENING', 'BUSY', 'GRAVITY_STARTING', 'GRAVITY'):
+            if self._state in ('READY', 'DRAGGING', 'RETURNING', 'MOVING', 'OPENING', 'BUSY', 'GRAVITY_STARTING', 'GRAVITY'):
                 reason = ''
                 if now - self._last_heartbeat > GUI_TIMEOUT:
                     reason = '界面心跳超时'
                 if elapsed > .2 or elapsed < 0:
                     reason = '控制循环延迟过大'
+                enabling_arm = (
+                    self._state == 'BUSY'
+                    and self._operation == ('unlock', None)
+                    and (any(p['kind'] == 'start_enable' for p in self._pending.values())
+                         or (self._feedback_wait is not None and self._feedback_wait['kind'] == 'start_enable'))
+                )
                 if not reason and self._operation == ('unlock', None):
-                    reason = manual_start_error(self._last_backend, now)
+                    reason = manual_start_error(self._last_backend, now, enable_in_flight=enabling_arm)
                 if (not reason and self._state == 'BUSY' and self._operation
                         and self._operation[0] in ('mode', 'end_teaching')):
                     reason = mode_transition_error(
@@ -1345,7 +1450,7 @@ class Controller:
                         self._halt('操作服务超时', now, fault=True)
             self._check_feedback_wait(now)
             self._tick_gravity(now)
-            if self._state in ('READY', 'DRAGGING', 'RETURNING', 'OPENING'):
+            if self._state in ('READY', 'DRAGGING', 'RETURNING', 'MOVING', 'OPENING'):
                 reason = (readiness_error(self._last_backend, now,
                                           gripper=configured_gripper(self._last_backend),
                                           allow_disabled_gripper=True)
@@ -1358,7 +1463,7 @@ class Controller:
                     reason = '界面心跳超时'
                 if elapsed > .2 or elapsed < 0:
                     reason = '控制循环延迟过大'
-                if self._active and now - self._motion_start > 90:
+                if (self._active or self._state == 'MOVING') and now - self._motion_start > 90:
                     reason = '本次持续操作超过 90 秒，请松开后重试'
                 if self._state == 'READY' and now - self._last_activity > 60:
                     reason = '手动控制空闲超过 60 秒'
@@ -1369,6 +1474,11 @@ class Controller:
                     self._follow(now, max(.001, min(PERIOD * 2, elapsed)))
                 except Exception as exc:
                     self._halt('运动发送失败：' + str(exc), now, fault=True)
+            elif self._state == 'MOVING':
+                try:
+                    self._follow_move_joints(now, max(.001, min(PERIOD * 2, elapsed)))
+                except Exception as exc:
+                    self._halt('目标位姿运动失败：' + str(exc), now, fault=True)
             elif self._state == 'RETURNING':
                 try:
                     self._follow_return_zero(now, max(.001, min(PERIOD * 2, elapsed)))

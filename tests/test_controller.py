@@ -123,9 +123,10 @@ def test_full_six_joint_target_preserves_nonselected_axes(rig):
     for joint in ARM_JOINTS:
         if joint != 'joint4':
             assert all(m[joint] == before[joint] for m in messages)
-    assert 20 < messages[-1]['joint4'] < 30
+    assert 35 < messages[-1]['joint4'] < 55
     velocities = [(b['joint4'] - a['joint4']) / .02 for a, b in zip(messages, messages[1:])]
-    assert max(velocities) <= 5. + 1e-8
+    from piperx_controller import DEFAULT_JOINT_RATE_DEG_S
+    assert max(velocities) <= DEFAULT_JOINT_RATE_DEG_S + 1e-8
     assert max(abs(b - a) / .02 for a, b in zip(velocities, velocities[1:])) <= 20. + 1e-6
 
 
@@ -842,7 +843,7 @@ def test_screenshot_joint3_pose_allows_mode_recovery_without_joint_targets(rig, 
     else:
         configure_ended_teaching_with_unset_speed(rig)
         rig[1].s['arm']['mode_feedback'] = '6'
-    rig[1].s['positions'].update(joint1=-2., joint2=2.1, joint3=.9,
+    rig[1].s['positions'].update(joint1=-2., joint2=2.1, joint3=6.0,
                                 joint4=36., joint5=-1.2, joint6=6.6)
     step(rig)
     snapshot = rig[2].snapshot()
@@ -850,7 +851,7 @@ def test_screenshot_joint3_pose_allows_mode_recovery_without_joint_targets(rig, 
     assert snapshot['teaching_exit_ready' if action == 'end_teaching' else 'mode_switch_ready']
     blockers = {issue['key']: issue for issue in snapshot['blockers']}
     assert {'configuration', 'control_mode', 'position_joint3', 'motion_mode'} <= blockers.keys()
-    assert '+0.9°' in blockers['position_joint3']['detail']
+    assert '+6.0°' in blockers['position_joint3']['detail']
     if action == 'mode':
         rig[2].mode(1)
     else:
@@ -888,10 +889,10 @@ def test_zero_residual_allows_control_hold_and_return_with_valid_targets(rig):
 
 
 def test_outside_target_range_still_blocks_motion_with_actionable_value(rig):
-    rig[1].s['positions']['joint3'] = .9
+    rig[1].s['positions']['joint3'] = 6.0
     step(rig)
     issue = rig[2].snapshot()['readiness_error']
-    assert 'J3 实测 +0.9°' in issue
+    assert 'J3 实测 +6.0°' in issue
     assert '[-170°, 0°]' in issue
     assert '原示教流程' in issue
     rig[2].unlock()
@@ -961,7 +962,7 @@ def test_blockers_list_reports_simultaneous_issues_without_mutating_authorizatio
     from piperx_controller import control_blockers
     configure_ended_teaching_with_unset_speed(rig)
     rig[1].s['graph_error'] = '两个驱动'
-    rig[1].s['positions']['joint3'] = .9
+    rig[1].s['positions']['joint3'] = 6.0
     rig[1].s['motors']['joint5'] = False
     rig[1].s['motor_details']['joint2']['level'] = 2
     before = copy.deepcopy(rig[1].s)
@@ -1484,7 +1485,8 @@ def test_return_zero_moves_arm_and_gripper_slowly_in_complete_frames(rig):
         assert all(set(p) == set(ARM_JOINTS) | {'gripper'} for p in rig[1].published)
         assert abs(values[-1]) < abs(start[joint])
         velocities = [(b - a) / .02 for a, b in zip(values, values[1:])]
-        assert max(map(abs, velocities)) <= (5. if joint == 'gripper' else 3.) + 1e-8
+        from piperx_controller import DEFAULT_GRIPPER_RATE_MM_S, DEFAULT_JOINT_RATE_DEG_S
+        assert max(map(abs, velocities)) <= (DEFAULT_GRIPPER_RATE_MM_S if joint == 'gripper' else DEFAULT_JOINT_RATE_DEG_S) + 1e-8
         # Early acceleration follows the same bounded path as manual sliders.
         accelerations = [abs(b - a) / .02 for a, b in zip(velocities[:30], velocities[1:30])]
         assert max(accelerations) <= (40. if joint == 'gripper' else 20.) + 1e-6

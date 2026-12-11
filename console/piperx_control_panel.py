@@ -30,9 +30,20 @@ except ImportError as exc:
     raise SystemExit('缺少 Qt 界面依赖。请使用系统 Python；Ubuntu 依赖包为 python3-pyqt5。') from exc
 
 from piper_models import (
-    DEFAULT_ARM_TYPE, SUPPORTED_ARM_TYPES, arm_brand, arm_label, limits_for_arm,
+    ARM_JOINTS, DEFAULT_ARM_TYPE, SUPPORTED_ARM_TYPES, arm_brand, arm_label, limits_for_arm,
 )
-from piperx_controller import Controller, JOINTS, LIMITS, diagnostic_issue, readiness_error
+from piperx_controller import (
+    Controller,
+    DEFAULT_GRIPPER_RATE_MM_S,
+    DEFAULT_JOINT_RATE_DEG_S,
+    JOINTS,
+    LIMITS,
+    MAX_GRIPPER_RATE_MM_S,
+    MAX_JOINT_RATE_DEG_S,
+    diagnostic_issue,
+    readiness_error,
+)
+from piperx_ik import solve_ik
 
 CTRL_MODES = {0: '待机', 1: 'CAN 控制', 2: '示教', 3: '以太网', 4: 'Wi-Fi',
               5: '遥控', 6: '联动示教', 7: '离线轨迹'}
@@ -41,7 +52,7 @@ MOTION_MODES = {0: 'MOVE P', 1: 'MOVE J', 2: 'MOVE L', 3: 'MOVE C',
 TEACH_STATES = {0: '未开启', 1: '正在记录 · 拖动示教', 2: '记录已结束',
                 3: '轨迹播放中', 4: '轨迹播放已暂停', 5: '轨迹恢复播放',
                 6: '轨迹执行已终止', 7: '正在前往轨迹起点'}
-ACTIVE_STATES = ('READY', 'DRAGGING', 'JOGGING', 'RETURNING', 'OPENING', 'BUSY', 'GRAVITY_STARTING', 'GRAVITY')
+ACTIVE_STATES = ('READY', 'DRAGGING', 'JOGGING', 'RETURNING', 'MOVING', 'OPENING', 'BUSY', 'GRAVITY_STARTING', 'GRAVITY')
 
 
 STYLE = """
@@ -281,6 +292,7 @@ class ControlPanel(QMainWindow):
         self._tick_count = 0
         self._control_requested = False
         self._last_notice = '界面只读启动；点击开始控制后，机械臂与夹爪一起准备就绪。'
+        self._ik_solution = None
         self._build()
         self._escape = None
         if not embedded:
@@ -309,14 +321,21 @@ class ControlPanel(QMainWindow):
         side.addWidget(label('工作空间', 'sideSub'))
         nav_group = QButtonGroup(self)
         nav_group.setExclusive(True)
-        self.nav_buttons = []
-        for i, title in enumerate(('关节控制', '设备诊断', '模式管理', '操作记录')):
-            nav = button(f'0{i+1}   {title}', name='nav')
+        self.nav_buttons = {}
+        nav_order = (
+            (0, '01   关节控制'),
+            (4, '02   位姿 IK'),
+            (1, '03   设备诊断'),
+            (2, '04   模式管理'),
+            (3, '05   操作记录'),
+        )
+        for page_idx, title in nav_order:
+            nav = button(title, name='nav')
             nav.setCheckable(True)
-            nav.clicked.connect(lambda _checked=False, n=i: self.set_page(n))
+            nav.clicked.connect(lambda _checked=False, n=page_idx: self.set_page(n))
             nav_group.addButton(nav)
             side.addWidget(nav)
-            self.nav_buttons.append(nav)
+            self.nav_buttons[page_idx] = nav
         self.nav_buttons[0].setChecked(True)
         side.addStretch(1)
         side.addWidget(label('离线演示 / 模拟数据' if self.demo else '真机连接 / ROS 2', 'sideBadge'))
@@ -379,6 +398,7 @@ class ControlPanel(QMainWindow):
         self.pages.addWidget(self._diagnostics_page())
         self.pages.addWidget(self._help_page())
         self.pages.addWidget(self._logs_page())
+        self.pages.addWidget(self._ik_page())
         work.addWidget(self.pages, 1)
         footer = QHBoxLayout()
         self.notice = label('', 'caption')
@@ -390,7 +410,36 @@ class ControlPanel(QMainWindow):
 
     def _manual_page(self):
         page = QWidget()
-        layout = box(page, horizontal=True, margins=(0, 0, 0, 0), spacing=16)
+        outer_layout = box(page, margins=(0, 0, 0, 0), spacing=12)
+
+        settings = card()
+        settings_layout = box(settings, horizontal=True, margins=(16, 10, 16, 10), spacing=10)
+        settings_layout.addWidget(label('控制设置', 'sectionTitle'))
+        settings_layout.addSpacing(4)
+        settings_layout.addWidget(label('速度', 'muted'))
+        self.rate_joint = self._inline_number(settings_layout, '关节', DEFAULT_JOINT_RATE_DEG_S, .2, MAX_JOINT_RATE_DEG_S, ' °/s', 82)
+        self.rate_gripper = self._inline_number(settings_layout, '夹爪', DEFAULT_GRIPPER_RATE_MM_S, .2, MAX_GRIPPER_RATE_MM_S, ' mm/s', 90)
+        self.apply_rates_button = button('应用速度', self.apply_rates, 'small')
+        self.apply_rates_button.setFixedHeight(32)
+        settings_layout.addWidget(self.apply_rates_button)
+        vsep = QFrame()
+        vsep.setFixedWidth(1)
+        vsep.setFixedHeight(22)
+        vsep.setStyleSheet('background: #E2EAF0; border: none;')
+        settings_layout.addSpacing(4)
+        settings_layout.addWidget(vsep)
+        settings_layout.addSpacing(4)
+        settings_layout.addWidget(label('微调', 'muted'))
+        self.step_joint = self._inline_number(settings_layout, '关节', .5, .1, 5., ' °', 68)
+        self.step_gripper = self._inline_number(settings_layout, '夹爪', 1., .1, 10., ' mm', 76)
+        settings_layout.addStretch(1)
+        outer_layout.addWidget(settings)
+
+        layout = QHBoxLayout()
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(14)
+        outer_layout.addLayout(layout, 1)
+
         joint_card = card()
         joints = box(joint_card, margins=(16, 15, 16, 12), spacing=10)
         title = QHBoxLayout()
@@ -476,7 +525,8 @@ class ControlPanel(QMainWindow):
         self.gripper_reason = label('夹爪：等待反馈', 'caption', True)
         self.gripper_reason.setTextInteractionFlags(Qt.TextSelectableByMouse)
         joints.addWidget(self.gripper_reason)
-        self.tcp_text = label('TCP · 等待反馈', 'caption')
+        self.tcp_text = label('TCP · 等待反馈', 'caption', True)
+        self.tcp_text.setTextInteractionFlags(Qt.TextSelectableByMouse)
         joints.addWidget(self.tcp_text)
         layout.addWidget(joint_card, 1)
 
@@ -485,20 +535,6 @@ class ControlPanel(QMainWindow):
         inspector.setStyleSheet('QWidget#inspector { background: #F3F6F9; }')
         right = box(inspector, margins=(0, 0, 0, 0), spacing=12)
         right.setSizeConstraint(QLayout.SetMinimumSize)
-        settings = card()
-        settings_layout = box(settings, margins=(16, 16, 16, 16), spacing=10)
-        settings_layout.setSizeConstraint(QLayout.SetMinimumSize)
-        settings_layout.addWidget(label('控制设置', 'sectionTitle'))
-        settings_layout.addWidget(label('跟随速度', 'muted'))
-        self.rate_joint = self._number(settings_layout, '关节', 5., .2, 10., ' °/s')
-        self.rate_gripper = self._number(settings_layout, '夹爪', 10., .2, 20., ' mm/s')
-        self.apply_rates_button = button('应用速度', self.apply_rates)
-        settings_layout.addWidget(self.apply_rates_button)
-        settings_layout.addWidget(separator())
-        settings_layout.addWidget(label('单次微调', 'muted'))
-        self.step_joint = self._number(settings_layout, '关节', .5, .1, 5., ' °')
-        self.step_gripper = self._number(settings_layout, '夹爪', 1., .1, 10., ' mm')
-        right.addWidget(settings)
         zero = card()
         zero_layout = box(zero, margins=(16, 14, 16, 14), spacing=8)
         zero_layout.addWidget(label('零位', 'sectionTitle'))
@@ -517,19 +553,53 @@ class ControlPanel(QMainWindow):
         zero_layout.addWidget(self.return_zero_progress)
         self.return_zero_status = label('请先开始控制', 'caption', True)
         zero_layout.addWidget(self.return_zero_status)
-        self.return_zero_speed = label('目标速度 3 °/s · 5 mm/s', 'caption', True)
+        self.return_zero_speed = label(
+            f'目标速度 {DEFAULT_JOINT_RATE_DEG_S:g} °/s · {DEFAULT_GRIPPER_RATE_MM_S:g} mm/s', 'caption', True)
         zero_layout.addWidget(self.return_zero_speed)
         zero_layout.addWidget(label('可随时停止 · 保持使能', 'caption', True))
         zero_layout.setSizeConstraint(QLayout.SetMinimumSize)
         right.addWidget(zero)
+
+        pose_card = card()
+        pose_layout = box(pose_card, margins=(16, 14, 16, 14), spacing=6)
+        pose_layout.addWidget(label('末端位姿', 'sectionTitle'))
+        pose_layout.addWidget(label('位置 (m / mm)', 'muted'))
+        self.pose_xyz_label = label('等待 TCP 反馈', 'caption', True)
+        self.pose_xyz_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        pose_layout.addWidget(self.pose_xyz_label)
+        pose_layout.addWidget(separator())
+        pose_layout.addWidget(label('姿态 RPY (rad / °)', 'muted'))
+        self.pose_rpy_label = label('等待 TCP 反馈', 'caption', True)
+        self.pose_rpy_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        pose_layout.addWidget(self.pose_rpy_label)
+        self.copy_pose_button = button('复制位姿与关节', self.copy_pose)
+        pose_layout.addWidget(self.copy_pose_button)
+        pose_layout.setSizeConstraint(QLayout.SetMinimumSize)
+        right.addWidget(pose_card)
         right.addStretch(1)
         inspector_scroll = QScrollArea()
         inspector_scroll.setWidgetResizable(True)
-        inspector_scroll.setFixedWidth(220)
+        inspector_scroll.setFixedWidth(244)
         inspector_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         inspector_scroll.setWidget(inspector)
         layout.addWidget(inspector_scroll)
         return page
+
+    def _inline_number(self, layout, title, value, low, high, suffix, width):
+        layout.addWidget(label(title, 'caption'))
+        number = QDoubleSpinBox()
+        number.setLocale(QLocale.c())
+        number.setRange(low, high)
+        number.setDecimals(1)
+        number.setSingleStep(.1)
+        number.setValue(value)
+        number.setSuffix(suffix)
+        number.setFixedWidth(width)
+        number.setFixedHeight(32)
+        number.setAlignment(Qt.AlignRight)
+        number.setButtonSymbols(QDoubleSpinBox.NoButtons)
+        layout.addWidget(number)
+        return number
 
     def _number(self, layout, title, value, low, high, suffix):
         row = QHBoxLayout()
@@ -728,12 +798,98 @@ class ControlPanel(QMainWindow):
         layout.addWidget(self.log_box, 1)
         return page
 
+    def _ik_page(self):
+        page = QWidget()
+        layout = box(page, horizontal=True, margins=(0, 0, 0, 0), spacing=14)
+
+        left = card()
+        left_layout = box(left, margins=(18, 16, 18, 16), spacing=10)
+        left_layout.addWidget(label('目标末端法兰位姿（基座系）', 'sectionTitle'))
+        left_layout.addWidget(label('输入目标位置与姿态后点击“IK 解算”预览六轴角度；解算不会移动机械臂。', 'muted', True))
+
+        self.ik_current_pose = label('当前末端位姿：等待 TCP 反馈', 'caption', True)
+        self.ik_current_pose.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        left_layout.addWidget(self.ik_current_pose)
+        left_layout.addWidget(separator())
+
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(10)
+        grid.setVerticalSpacing(10)
+        self.ik_inputs = {}
+        specs = (
+            ('x', 'X (位置)', -600.0, 600.0, 200.0, ' mm'),
+            ('y', 'Y (位置)', -600.0, 600.0, 0.0, ' mm'),
+            ('z', 'Z (位置)', -200.0, 700.0, 200.0, ' mm'),
+            ('rx', 'RX (Roll)', -180.0, 180.0, -90.0, ' °'),
+            ('ry', 'RY (Pitch)', -180.0, 180.0, 0.0, ' °'),
+            ('rz', 'RZ (Yaw)', -180.0, 180.0, 0.0, ' °'),
+        )
+        for row_idx, (key, title_txt, lo, hi, default_val, suffix) in enumerate(specs):
+            grid.addWidget(label(title_txt, 'muted'), row_idx, 0)
+            spin = QDoubleSpinBox()
+            spin.setLocale(QLocale.c())
+            spin.setRange(lo, hi)
+            spin.setDecimals(2)
+            spin.setSingleStep(1.0)
+            spin.setValue(default_val)
+            spin.setSuffix(suffix)
+            spin.setFixedHeight(34)
+            spin.setAlignment(Qt.AlignRight)
+            spin.valueChanged.connect(self._invalidate_ik_solution)
+            grid.addWidget(spin, row_idx, 1)
+            self.ik_inputs[key] = spin
+        grid.setColumnStretch(1, 1)
+        left_layout.addLayout(grid)
+
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(10)
+        self.ik_fill_button = button('填入当前位姿', self.fill_current_pose_to_ik)
+        self.ik_solve_button = button('IK 解算', self.run_ik_solve, 'primary')
+        btn_row.addWidget(self.ik_fill_button)
+        btn_row.addWidget(self.ik_solve_button)
+        left_layout.addLayout(btn_row)
+        left_layout.addStretch(1)
+        layout.addWidget(left, 1)
+
+        right = card()
+        right_layout = box(right, margins=(18, 16, 18, 16), spacing=10)
+        right_layout.addWidget(label('IK 解算结果与安全执行', 'sectionTitle'))
+        self.ik_status_label = label('尚未解算：请填入目标位姿并点击“IK 解算”。', 'muted', True)
+        right_layout.addWidget(self.ik_status_label)
+
+        self.ik_table = QTableWidget(6, 4)
+        self.ik_table.setHorizontalHeaderLabels(['关节', '当前 (°)', 'IK 目标 (°)', '变化量 Δ'])
+        self.ik_table.verticalHeader().setVisible(False)
+        self.ik_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.ik_table.setSelectionMode(QAbstractItemView.NoSelection)
+        self.ik_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        for i in range(6):
+            self.ik_table.setItem(i, 0, QTableWidgetItem(f'J{i+1}'))
+            for col in (1, 2, 3):
+                item = QTableWidgetItem('--')
+                item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                self.ik_table.setItem(i, col, item)
+        self.ik_table.setFixedHeight(225)
+        right_layout.addWidget(self.ik_table)
+
+        self.ik_go_button = button('按住前往目标位姿', name='primary')
+        self.ik_go_button.setEnabled(False)
+        self.ik_go_button.pressed.connect(self.press_ik_move)
+        self.ik_go_button.released.connect(self.release)
+        right_layout.addWidget(self.ik_go_button)
+        right_layout.addWidget(label('安全提示：按住期间按统一速度六轴平滑插补前往，松手立即停止并保持使能；无自动避障。', 'caption', True))
+        right_layout.addStretch(1)
+        layout.addWidget(right, 1)
+        return page
+
     def set_page(self, index):
-        if index != 0:
-            self._lock_for_inactive('离开关节控制页，已结束手动控制')
+        if index not in (0, 4):
+            self._lock_for_inactive('离开控制页，已结束手动控制')
+        else:
+            self.release()
         self.pages.setCurrentIndex(index)
         self.nav_buttons[index].setChecked(True)
-        self.page_title.setText(('关节控制', '设备诊断', '模式管理', '操作记录')[index])
+        self.page_title.setText(('关节控制', '设备诊断', '模式管理', '操作记录', '位姿 IK')[index])
 
     def log(self, text):
         self._last_notice = str(text)
@@ -1082,16 +1238,50 @@ class ControlPanel(QMainWindow):
             go.setEnabled((ready or own_drag) and not row_issue)
             go.setToolTip(row_issue or '持续按住期间移动；松手即停止跟随')
             self.entries[joint].setEnabled(idle or ready or own_drag)
-        if state not in ('READY', 'DRAGGING', 'JOGGING'):
+        if state not in ('READY', 'DRAGGING', 'JOGGING', 'MOVING'):
             self.active_joint = None
             for slider in self.sliders.values():
                 slider.pressed = False
         tcp = data.get('tcp')
         if tcp and fresh(data, 'tcp_time', 1.):
-            self.tcp_text.setText(f'TCP / 基座 [m]     X  {tcp[0]:+.3f}     Y  {tcp[1]:+.3f}     Z  {tcp[2]:+.3f}')
-            self.tcp_text.setToolTip('RPY [°] ' + ' / '.join(f'{v:+.1f}' for v in tcp[3:]))
+            x, y, z, rx_deg, ry_deg, rz_deg = tcp
+            rx_rad, ry_rad, rz_rad = map(math.radians, (rx_deg, ry_deg, rz_deg))
+            self.tcp_text.setText(
+                f'TCP / 基座   X {x:+.4f} m ({x*1000:+.1f} mm)   Y {y:+.4f} m ({y*1000:+.1f} mm)   '
+                f'Z {z:+.4f} m ({z*1000:+.1f} mm)   |   RPY {rx_deg:+.1f}° / {ry_deg:+.1f}° / {rz_deg:+.1f}°'
+            )
+            self.tcp_text.setToolTip(
+                f'RPY [rad] {rx_rad:+.4f} / {ry_rad:+.4f} / {rz_rad:+.4f}'
+            )
+            self.pose_xyz_label.setText(
+                f'X: {x:+.4f} m ({x*1000:+.1f} mm)\n'
+                f'Y: {y:+.4f} m ({y*1000:+.1f} mm)\n'
+                f'Z: {z:+.4f} m ({z*1000:+.1f} mm)'
+            )
+            self.pose_rpy_label.setText(
+                f'RX: {rx_rad:+.4f} rad ({rx_deg:+.2f}°)\n'
+                f'RY: {ry_rad:+.4f} rad ({ry_deg:+.2f}°)\n'
+                f'RZ: {rz_rad:+.4f} rad ({rz_deg:+.2f}°)'
+            )
+            self.ik_current_pose.setText(
+                f'当前位姿：X {x*1000:+.1f}  Y {y*1000:+.1f}  Z {z*1000:+.1f} mm  |  '
+                f'RPY {rx_deg:+.1f}° / {ry_deg:+.1f}° / {rz_deg:+.1f}°'
+            )
         else:
             self.tcp_text.setText('等待 TCP 反馈')
+            self.pose_xyz_label.setText('等待 TCP 反馈')
+            self.pose_rpy_label.setText('等待 TCP 反馈')
+            self.ik_current_pose.setText('当前末端位姿：等待 TCP 反馈')
+        self.ik_go_button.setEnabled(bool(self._ik_solution) and state in ('READY', 'MOVING'))
+        if fresh(data, 'positions_time', 1.):
+            pos_map = data.get('positions', {})
+            for i, joint in enumerate(ARM_JOINTS):
+                cur = pos_map.get(joint)
+                if isinstance(cur, (int, float)) and math.isfinite(cur):
+                    self.ik_table.item(i, 1).setText(f'{cur:+.2f}')
+                    if self._ik_solution and joint in self._ik_solution:
+                        delta = self._ik_solution[joint] - cur
+                        self.ik_table.item(i, 3).setText(f'{delta:+.2f}°')
         if self._tick_count % 5 == 0:
             self.render_diagnostics(snapshot, motor_fresh)
         for _ in range(30):
@@ -1127,9 +1317,107 @@ class ControlPanel(QMainWindow):
             status = status if '中止' in status or '停止' in status else '请先开始控制'
         self.return_zero_status.setText(status)
         self.return_zero_status.setStyleSheet('color: #247C66;' if returning or at_zero else 'color: #738599;')
-        joint_rate = min(3., snapshot.get('rate_joint', 3.))
-        gripper_rate = min(5., snapshot.get('rate_gripper', 5.))
+        joint_rate = snapshot.get('rate_joint', DEFAULT_JOINT_RATE_DEG_S)
+        gripper_rate = snapshot.get('rate_gripper', DEFAULT_GRIPPER_RATE_MM_S)
         self.return_zero_speed.setText(f'目标速度 {joint_rate:g} °/s · {gripper_rate:g} mm/s')
+
+    def copy_pose(self):
+        snapshot = self.controller.snapshot()
+        data = snapshot.get('backend', {})
+        tcp = data.get('tcp')
+        positions = data.get('positions', {})
+        lines = []
+        if tcp and fresh(data, 'tcp_time', 1.):
+            x, y, z, rx_deg, ry_deg, rz_deg = tcp
+            rx_rad, ry_rad, rz_rad = map(math.radians, (rx_deg, ry_deg, rz_deg))
+            lines.extend([
+                '1. 末端法兰位姿 (Flange Pose)',
+                f'  X: {x:.6f} m ({x*1000:.2f} mm)',
+                f'  Y: {y:.6f} m ({y*1000:.2f} mm)',
+                f'  Z: {z:.6f} m ({z*1000:.2f} mm)',
+                f'  RX (Roll):  {rx_rad:.6f} rad ({rx_deg:.3f}°)',
+                f'  RY (Pitch): {ry_rad:.6f} rad ({ry_deg:.3f}°)',
+                f'  RZ (Yaw):   {rz_rad:.6f} rad ({rz_deg:.3f}°)',
+            ])
+        else:
+            lines.append('1. 末端法兰位姿: 暂无有效反馈')
+        if fresh(data, 'positions_time', 1.):
+            lines.append('2. 六轴关节角度 (Joint Angles)')
+            for i in range(1, 7):
+                deg = positions.get(f'joint{i}')
+                if isinstance(deg, (int, float)) and math.isfinite(deg):
+                    lines.append(f'  Joint {i}: {math.radians(deg):.6f} rad ({deg:.3f}°)')
+            grip = positions.get('gripper')
+            if isinstance(grip, (int, float)) and math.isfinite(grip):
+                lines.append(f'3. 夹爪开合宽度: {grip/1000:.4f} m ({grip:.2f} mm)')
+        text = '\n'.join(lines)
+        clipboard = QApplication.clipboard()
+        if clipboard is not None:
+            clipboard.setText(text)
+        self._last_notice = '已复制当前末端位姿与关节角度到剪贴板'
+        self.log('已复制当前末端位姿与关节角度')
+
+    def _invalidate_ik_solution(self):
+        self._ik_solution = None
+        self.ik_go_button.setEnabled(False)
+
+    def fill_current_pose_to_ik(self):
+        data = self.controller.snapshot().get('backend', {})
+        tcp = data.get('tcp')
+        if not (tcp and fresh(data, 'tcp_time', 1.)):
+            self.log('暂无有效 TCP 反馈，无法填入当前位姿')
+            return
+        x, y, z, rx_deg, ry_deg, rz_deg = tcp
+        vals = dict(x=x * 1000.0, y=y * 1000.0, z=z * 1000.0, rx=rx_deg, ry=ry_deg, rz=rz_deg)
+        for key, val in vals.items():
+            spin = self.ik_inputs[key]
+            spin.blockSignals(True)
+            spin.setValue(val)
+            spin.blockSignals(False)
+        self._invalidate_ik_solution()
+        self.ik_status_label.setText('已填入当前位姿，可微调目标后点击“IK 解算”。')
+        self.ik_status_label.setStyleSheet('color: #5D6F82;')
+
+    def run_ik_solve(self):
+        data = self.controller.snapshot().get('backend', {})
+        pos_map = data.get('positions', {})
+        seed = {j: pos_map[j] for j in ARM_JOINTS} if all(j in pos_map for j in ARM_JOINTS) else None
+        target_xyz = (
+            self.ik_inputs['x'].value() / 1000.0,
+            self.ik_inputs['y'].value() / 1000.0,
+            self.ik_inputs['z'].value() / 1000.0,
+        )
+        target_rpy = (
+            self.ik_inputs['rx'].value(),
+            self.ik_inputs['ry'].value(),
+            self.ik_inputs['rz'].value(),
+        )
+        res = solve_ik(target_xyz, target_rpy, seed_deg=seed, arm_type=self.active_arm_type)
+        if res.ok:
+            self._ik_solution = res.joints_deg
+            self.ik_status_label.setText(res.message)
+            self.ik_status_label.setStyleSheet('color: #247C66;')
+            for i, joint in enumerate(ARM_JOINTS):
+                self.ik_table.item(i, 2).setText(f"{res.joints_deg[joint]:+.2f}")
+                if seed is not None:
+                    self.ik_table.item(i, 3).setText(f"{res.joints_deg[joint] - seed[joint]:+.2f}°")
+            self.log(res.message)
+        else:
+            self._ik_solution = None
+            self.ik_status_label.setText(res.message)
+            self.ik_status_label.setStyleSheet('color: #C24646;')
+            for i in range(6):
+                self.ik_table.item(i, 2).setText('--')
+                self.ik_table.item(i, 3).setText('--')
+            self.log(res.message)
+        state = self.controller.snapshot().get('state', 'LOCKED')
+        self.ik_go_button.setEnabled(bool(self._ik_solution) and state in ('READY', 'MOVING'))
+
+    def press_ik_move(self):
+        if not self._ik_solution:
+            return
+        self.controller.heartbeat()
+        self.controller.move_joints(self._ik_solution)
 
     def render_modes(self, snapshot):
         data = snapshot.get('backend', {})

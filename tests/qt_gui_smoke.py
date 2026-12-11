@@ -468,8 +468,8 @@ def main():
         backend._state['arm'].update(ctrl_mode='2', teach_status='2', arm_status='0', mode_feedback='6')
         # The real screenshot also has J3 just beyond its command range. This
         # must not prevent a mode-only operation or silently become a move.
-        backend._state['positions']['joint3'] = .9
-        backend._target['joint3'] = .9
+        backend._state['positions']['joint3'] = 6.0
+        backend._target['joint3'] = 6.0
         pump(.25)
         assert panel.page_title.text() == '模式管理'
         assert panel.mode_button.isVisible() and panel.mode_button.isEnabled()
@@ -556,7 +556,7 @@ def main():
         pump(.3)
         assert panel.pages.currentIndex() == 1
         details = panel.blockers_view.toPlainText()
-        for detail in ('2 个同名驱动', '速度配置为 0', 'J3', '+0.9', '模式管理'):
+        for detail in ('2 个同名驱动', '速度配置为 0', 'J3', '+6.0', '模式管理'):
             assert detail in details, (detail, details)
         assert not panel.mode_button.isEnabled() and not panel.manual_button.isEnabled()
         assert backend.calls == [], ('Inspecting blockers wrote commands', backend.calls)

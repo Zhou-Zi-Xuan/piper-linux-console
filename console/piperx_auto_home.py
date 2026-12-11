@@ -15,7 +15,12 @@ import threading
 import time
 
 from piper_models import DEFAULT_ARM_TYPE, SUPPORTED_ARM_TYPES
-from piperx_controller import Controller, _integer
+from piperx_controller import (
+    Controller,
+    DEFAULT_GRIPPER_RATE_MM_S,
+    DEFAULT_JOINT_RATE_DEG_S,
+    _integer,
+)
 from piperx_transport import DemoTransport, RosTransport
 
 
@@ -80,6 +85,7 @@ def _feedback_ready(snap):
 
 
 def run_auto_home(controller, *, driver_pid=None, stop_event=None,
+                  joint_rate=DEFAULT_JOINT_RATE_DEG_S, gripper_rate=DEFAULT_GRIPPER_RATE_MM_S,
                   connect_timeout=25.0, blocker_grace=3.0,
                   mode_timeout=25.0, unlock_timeout=25.0, home_timeout=150.0,
                   close_timeout=5.0, poll_interval=0.05,
@@ -210,7 +216,8 @@ def run_auto_home(controller, *, driver_pid=None, stop_event=None,
             log(msg)
             return False, msg
 
-        log('正在缓慢回零（六轴 0°、夹爪闭合），按 Ctrl+C 可随时停止…')
+        log(f'正在平稳回零（六轴 0°、夹爪闭合，速率 {joint_rate:g}°/s），按 Ctrl+C 可随时停止…')
+        controller.set_rates(joint_rate, gripper_rate)
         controller.return_zero()
         home_deadline = clock() + home_timeout
         last_report_time = clock()
@@ -262,6 +269,10 @@ def main(argv=None):
                         help='机械臂型号（默认 auto 自动识别驱动配置）')
     parser.add_argument('--driver-pid', type=int, default=None, help='驱动进程 PID；若退出则中止回零')
     parser.add_argument('--connect-timeout', type=float, default=25.0, help='等待驱动就绪超时秒数')
+    parser.add_argument('--joint-rate', type=float, default=DEFAULT_JOINT_RATE_DEG_S,
+                        help=f'回零关节速率（°/s，默认 {DEFAULT_JOINT_RATE_DEG_S:g}）')
+    parser.add_argument('--gripper-rate', type=float, default=DEFAULT_GRIPPER_RATE_MM_S,
+                        help=f'回零夹爪速率（mm/s，默认 {DEFAULT_GRIPPER_RATE_MM_S:g}）')
     parser.add_argument('--demo', action='store_true', help='使用离线模拟传输测试回零流程')
     args = parser.parse_args(argv)
 
@@ -284,6 +295,8 @@ def main(argv=None):
         controller,
         driver_pid=args.driver_pid,
         stop_event=stop_event,
+        joint_rate=args.joint_rate,
+        gripper_rate=args.gripper_rate,
         connect_timeout=args.connect_timeout,
     )
     return 0 if ok else 1

@@ -168,6 +168,8 @@ class DualArmControlPanel(QMainWindow):
             status = '已就绪'
         elif state == 'DRAGGING':
             status = '运动中'
+        elif state == 'MOVING':
+            status = '前往位姿'
         elif state == 'FAULT':
             status = '故障'
         elif not fresh(data, 'positions_time', .5):
